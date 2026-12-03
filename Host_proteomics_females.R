@@ -15,11 +15,15 @@ metadata_file <- "metadata.tsv"
 meta <- read_tsv(metadata_file, show_col_types = FALSE)
 
 meta <- meta %>%
-  mutate(group = recode(group,
-                        "group1" = "dss_hfid",
-                        "group2" = "dss",
-                        "group3" = "control",
-                        "group4" = "hfid"))
+  mutate(
+    group = dplyr::recode(
+      group,
+      "group1" = "dss_hfid",
+      "group2" = "dss",
+      "group3" = "control",
+      "group4" = "hfid"
+    )
+  )
 
 ####################################################################################
 # mouse to bacterial protein ratio
@@ -61,6 +65,7 @@ df_rel <- df_summary %>%
   group_by(sample_id) %>%
   mutate(rel_abundance = total_intensity / sum(total_intensity)) %>%
   ungroup()
+
 
 p <- ggplot(df_rel, aes(x = sample_id, y = rel_abundance, fill = Source)) +
   geom_bar(stat = "identity") +
@@ -146,26 +151,63 @@ ggsave(
 # Statistical Analysis & Excel Export
 # ####################################################################################
 
+
+# -----------------------------------------------------------------------------
 # 1. Statistical Analysis (Testing % Bacteria across groups)
+# -----------------------------------------------------------------------------
+
 # Since Mouse + Bacteria = 100%, we only need to test one source.
-df_stats_input <- df_rel %>% filter(Source == "Bacteria")
+df_stats_input <- df_rel %>%
+  filter(Source == "Bacteria")
 
-# Run ANOVA
-anova_res <- aov(rel_abundance ~ group, data = df_stats_input)
-anova_summary <- summary(anova_res)
+# Run pairwise Wilcoxon rank-sum tests
+# BH adjustment is applied across all six pairwise comparisons.
+wilcox_res <- df_stats_input %>%
+  pairwise_wilcox_test(
+    rel_abundance ~ group,
+    paired = FALSE,
+    p.adjust.method = "BH"
+  )
 
-# Run Tukey's Honest Significant Difference for pairwise group comparisons
-tukey_res <- TukeyHSD(anova_res)
-tukey_df <- as.data.frame(tukey_res$group) %>%
-  rownames_to_column(var = "Comparison") %>%
-  rename(p_adj = `p adj`) # Clean up column name
+# Convert results into a data frame
+wilcox_df <- wilcox_res %>%
+  mutate(
+    significance = case_when(
+      p.adj < 0.001 ~ "***",
+      p.adj < 0.01 ~ "**",
+      p.adj < 0.05 ~ "*",
+      TRUE ~ "ns"
+    )
+  )
 
+print(wilcox_df)
+
+# Extract the selected comparison: DSS vs DSS+HFiD
+selected_comparison <- wilcox_df %>%
+  filter(
+    (group1 == "dss" & group2 == "dss_hfid") |
+      (group1 == "dss_hfid" & group2 == "dss")
+  )
+
+print(selected_comparison)
+
+# Get significance label for the selected comparison
+selected_label <- selected_comparison$significance[1]
+
+
+# -----------------------------------------------------------------------------
 # 2. Prepare Data Frames for Excel Export (Converting to exact %)
-# Individual Sample Percentages (Pivoted for easy reading: Row = Sample, Cols = Mouse/Bacteria)
+# -----------------------------------------------------------------------------
+
+# Individual Sample Percentages
 excel_individual_samples <- df_rel %>%
   mutate(Percentage = rel_abundance * 100) %>%
   select(sample_id, group, Source, Percentage) %>%
-  pivot_wider(names_from = Source, values_from = Percentage, names_prefix = "%_")
+  pivot_wider(
+    names_from = Source,
+    values_from = Percentage,
+    names_prefix = "%_"
+  )
 
 # Group Means and Standard Deviations
 excel_group_means <- df_group_avg %>%
@@ -176,88 +218,131 @@ excel_group_means <- df_group_avg %>%
   select(group, Source, `Mean_%`, `SD_%`, n_samples) %>%
   arrange(Source, group)
 
+
+# -----------------------------------------------------------------------------
 # 3. Create and Save the Excel Workbook
+# -----------------------------------------------------------------------------
+
 wb <- createWorkbook()
 
-# Add worksheets
 addWorksheet(wb, "Individual_Samples")
 addWorksheet(wb, "Group_Means")
-addWorksheet(wb, "Stats_Tukey_PostHoc")
+addWorksheet(wb, "Stats_Wilcoxon_PostHoc")
 
-# Write data to worksheets
 writeData(wb, "Individual_Samples", excel_individual_samples)
 writeData(wb, "Group_Means", excel_group_means)
-writeData(wb, "Stats_Tukey_PostHoc", tukey_df)
+writeData(wb, "Stats_Wilcoxon_PostHoc", wilcox_df)
 
-# Save the workbook
-saveWorkbook(wb, "Mouse_vs_Microbiome_Contribution_Data.xlsx", overwrite = TRUE)
+saveWorkbook(
+  wb,
+  "Mouse_vs_Microbiome_Contribution_Data_wilc.xlsx",
+  overwrite = TRUE
+)
+
 
 # -----------------------------------------------------------------------------
-# Calculate Group Averages & Set Capitalized Labels
+# 4. Calculate Group Averages & Set Capitalized Labels
 # -----------------------------------------------------------------------------
+
 df_group_avg <- df_group_avg %>%
   mutate(
-    # The 'levels' look for your original data; the 'labels' rename them for the plot
-    group = factor(group, 
-                   levels = c("control", "hfid", "dss", "dss_hfid"),
-                   labels = c("Control", "HFiD", "DSS", "DSS+HFiD"))
+    group = factor(
+      group,
+      levels = c("control", "hfid", "dss", "dss_hfid"),
+      labels = c("Control", "HFiD", "DSS", "DSS+HFiD")
+    )
   )
 
+
 # -----------------------------------------------------------------------------
-# Generate Horizontal Bar Plot
+# 5. Generate Horizontal Bar Plot
 # -----------------------------------------------------------------------------
-p_group <- ggplot(df_group_avg,
-                  aes(x = group,
-                      y = mean_rel_abundance,
-                      fill = Source)) +
+
+p_group <- ggplot(
+  df_group_avg,
+  aes(
+    x = group,
+    y = mean_rel_abundance,
+    fill = Source
+  )
+) +
   geom_bar(stat = "identity", width = 0.7) +
   
   # Add percentage text inside the stacked bars
-  geom_text(aes(label = paste0(round(mean_rel_abundance * 100, 1), "%")),
-            position = position_stack(vjust = 0.5), 
-            size = 5, 
-            color = "black") +
+  geom_text(
+    aes(label = paste0(round(mean_rel_abundance * 100, 1), "%")),
+    position = position_stack(vjust = 0.5),
+    size = 5,
+    color = "black"
+  ) +
   
   coord_flip() +
   
   # Expand the Y-axis slightly to make room for the bracket
   scale_y_continuous(
-    limits = c(0, 1.15), 
+    limits = c(0, 1.15),
     expand = c(0, 0),
     labels = scales::percent_format(accuracy = 1),
-    breaks = seq(0, 1, 0.25) 
+    breaks = seq(0, 1, 0.25)
   ) +
+  
   labs(
     x = NULL,
     y = "Relative abundance (%)",
-    title = "Host vs microbial protein contribution (females)"
+    title = "Host vs microbial protein contribution (males)"
   ) +
   
-  # Reverse the legend order to match the physical layout of the stacked bars
   guides(fill = guide_legend(reverse = TRUE)) +
   
-  # Significance Bracket for DSS (Position 3) vs DSS+HFiD (Position 4)
-  # Vertical drop for 'DSS'
-  annotate("segment", x = 3, xend = 3, y = 1.02, yend = 1.05, linewidth = 0.6) +
-  # Vertical drop for 'DSS+HFiD'
-  annotate("segment", x = 4, xend = 4, y = 1.02, yend = 1.05, linewidth = 0.6) +
-  # Connecting bracket line
-  annotate("segment", x = 3, xend = 4, y = 1.05, yend = 1.05, linewidth = 0.6) +
-  # "****" text
-  annotate("text", x = 3.5, y = 1.08, label = "****", size = 4, fontface = "italic") +
+  # Significance Bracket: DSS vs DSS+HFiD
+  annotate(
+    "segment",
+    x = 3, xend = 3,
+    y = 1.02, yend = 1.05,
+    linewidth = 0.6
+  ) +
+  
+  annotate(
+    "segment",
+    x = 4, xend = 4,
+    y = 1.02, yend = 1.05,
+    linewidth = 0.6
+  ) +
+  
+  annotate(
+    "segment",
+    x = 3, xend = 4,
+    y = 1.05, yend = 1.05,
+    linewidth = 0.6
+  ) +
+  
+  # Display actual BH-adjusted Wilcoxon significance
+  annotate(
+    "text",
+    x = 3.5,
+    y = 1.08,
+    label = selected_label,
+    size = 4,
+    fontface = "italic"
+  ) +
   
   theme_bw(base_size = 11) +
   theme(
     plot.title = element_text(face = "bold", size = 12, hjust = 0),
     axis.title.x = element_text(size = 11),
-    
-    # *** ROTATED Y-AXIS LABELS HERE ***
-    axis.text.y = element_text(face = "bold", size = 10, angle = 45, hjust = 1),
-    
+    axis.text.y = element_text(
+      face = "bold",
+      size = 10,
+      angle = 45,
+      hjust = 1
+    ),
     axis.text.x = element_text(size = 10),
     panel.grid.major.y = element_blank(),
     panel.grid.minor = element_blank(),
-    panel.grid.major.x = element_line(linewidth = 0.3, color = "grey85"),
+    panel.grid.major.x = element_line(
+      linewidth = 0.3,
+      color = "grey85"
+    ),
     axis.line = element_line(color = "black", linewidth = 0.4),
     legend.title = element_blank(),
     legend.position = "top",
@@ -265,11 +350,15 @@ p_group <- ggplot(df_group_avg,
     plot.margin = margin(5, 10, 5, 5)
   )
 
-# Save the plot
+
+# -----------------------------------------------------------------------------
+# 6. Save the Plot
+# -----------------------------------------------------------------------------
+
 ggsave(
-  "group_average_horizontal_w_stat.png",
+  "group_average_horizontal_w_stat_wilc.png",
   plot = p_group,
-  width = 5.5, 
+  width = 5.5,
   height = 5,
   dpi = 300
 )
@@ -290,6 +379,12 @@ library(tibble)
 ctab_file <- "F_w_host_ms9_1p_r_filtered75.csv"
 
 df_full <- read_csv(ctab_file, show_col_types = FALSE)
+
+df_full <- df_full %>%
+  filter(str_ends(Protein, "MOUSE"))
+
+# Save filtered dataframe as Excel
+write_xlsx(df_full, "F_w_host_ms9_1p_r_filtered75_MOUSE.xlsx")
 
 # -------------------------------------------------------------------
 # Define annotation columns
@@ -1175,11 +1270,20 @@ write.xlsx(
 # ---------------------------
 # Heatmap
 # ---------------------------
+
+# Match Function annotations to the heatmap matrix rows
+function_labels <- row_annot$Function[
+  match(rownames(mat_top), row_annot$Protein)
+]
+
+# Replace displayed row names with Function
+rownames(mat_top) <- function_labels
+
 png(
   "immunoglobulin_proteins_heatmap_ALL.png",
-  width=2800,
-  height=3000,
-  res=300
+  width = 2800,
+  height = 3000,
+  res = 300
 )
 
 pheatmap(
@@ -1187,7 +1291,7 @@ pheatmap(
   cluster_rows = TRUE,
   cluster_cols = TRUE,
   treeheight_row = 0,
-  treeheight_col = 8,
+  treeheight_col = 0,
   annotation_col = anno_ord,
   annotation_colors = annotation_colors,
   show_rownames = TRUE,
@@ -1196,7 +1300,7 @@ pheatmap(
   na_col = "black",
   border_color = NA,
   color = viridis(100, option = "D"),
-  main = "Immunoglobulin proteins (males)",
+  main = "Immunoglobulin proteins (females)",
   legend = TRUE
 )
 
@@ -1332,13 +1436,22 @@ write.xlsx(
   overwrite = TRUE
 )
 
+
+# Match Function annotations to the heatmap matrix rows
+function_labels <- row_annot$Function[
+  match(rownames(mat_top), row_annot$Protein)
+]
+
+# Replace displayed row names with Function
+rownames(mat_top) <- function_labels
+
 # ---------------------------
 # HEATMAP
 # ---------------------------
 png(
   "globin_proteins_heatmap_ALL.png",
-  width = 2800,
-  height = 800,
+  width = 2500,
+  height = 600,
   res = 300
 )
 
@@ -1347,16 +1460,16 @@ pheatmap(
   cluster_rows = TRUE,
   cluster_cols = TRUE,
   treeheight_row = 0,
-  treeheight_col = 8,
+  treeheight_col = 0,
   annotation_col = anno_ord,
   annotation_colors = annotation_colors,
   show_rownames = TRUE,
-  fontsize_row = 8,
   fontsize = 14,
+  fontsize_row = 8,
   na_col = "black",
   border_color = NA,
-  color = viridis::viridis(100, option = "D"),
-  main = "Globin proteins (males)",
+  color = viridis(100, option = "D"),
+  main = "Globin proteins (females)",
   legend = TRUE
 )
 
@@ -1489,38 +1602,37 @@ write.xlsx(
   overwrite = TRUE
 )
 
-# ---------------------------
-# HEATMAP (labels ONLY for visualization)
-# ---------------------------
-mat_plot <- mat_top
 
-# ensure alignment before relabeling
-mat_plot <- mat_plot[row_annot$Protein, , drop = FALSE]
+# Match Function annotations to the heatmap matrix rows
+function_labels <- row_annot$Function[
+  match(rownames(mat_top), row_annot$Protein)
+]
 
-rownames(mat_plot) <- row_annot$label
+# Replace displayed row names with Function
+rownames(mat_top) <- function_labels
 
 png(
   "proteasome_proteins_heatmap_ALL.png",
-  width = 2800,
-  height = 2300,
+  width = 3100,
+  height = 1800,
   res = 300
 )
 
 pheatmap(
-  mat_plot,
+  mat_top,
   cluster_rows = TRUE,
   cluster_cols = TRUE,
   treeheight_row = 0,
-  treeheight_col = 8,
+  treeheight_col = 0,
   annotation_col = anno_ord,
   annotation_colors = annotation_colors,
   show_rownames = TRUE,
-  fontsize_row = 8,
   fontsize = 14,
+  fontsize_row = 8,
   na_col = "black",
   border_color = NA,
-  color = viridis::viridis(100, option = "D"),
-  main = "Proteasome proteins",
+  color = viridis(100, option = "D"),
+  main = "Proteasome proteins (females)",
   legend = TRUE
 )
 
@@ -1547,7 +1659,8 @@ library(ggpubr)
 # -----------------------
 
 crosstab <- read_tsv("imputed_data.tsv")
-meta <- read_tsv("metadata.tsv")
+
+
 
 # -----------------------
 # 2. Identify sample columns
@@ -1572,6 +1685,7 @@ row_annot_kw <- crosstab %>%
   ) %>%
   filter(!is.na(keyword))
 
+
 # -----------------------
 # 5. Build expression matrix
 # -----------------------
@@ -1587,7 +1701,18 @@ expr_matrix <- crosstab %>%
 # 6. Relative abundance normalization
 # -----------------------
 
-expr_matrix <- sweep(expr_matrix, 2, colSums(expr_matrix, na.rm = TRUE), "/")
+# Calculate total protein intensity for each sample
+sample_totals <- colSums(expr_matrix, na.rm = TRUE)
+
+# Divide each protein intensity by its sample's total intensity
+# Multiply by 100 to obtain percentage relative abundance
+
+expr_matrix <- sweep(
+  expr_matrix,
+  2,
+  sample_totals,
+  "/"
+) * 100
 
 # -----------------------
 # 7. Filter to keyword proteins
@@ -1595,16 +1720,23 @@ expr_matrix <- sweep(expr_matrix, 2, colSums(expr_matrix, na.rm = TRUE), "/")
 
 expr_df <- as.data.frame(expr_matrix) %>%
   rownames_to_column("Protein") %>%
-  left_join(row_annot_kw %>% select(Protein, keyword), by = "Protein") %>%
+  left_join(
+    row_annot_kw %>% select(Protein, keyword),
+    by = "Protein"
+  ) %>%
   filter(!is.na(keyword))
 
 # -----------------------
-# 8. Sum within keyword per sample
+# 8. Sum relative abundance within keyword per sample
 # -----------------------
 
 keyword_sum <- expr_df %>%
   group_by(keyword) %>%
-  summarise(across(all_of(sample_cols), sum), .groups = "drop")
+  summarise(
+    across(all_of(sample_cols), ~ sum(.x, na.rm = TRUE)),
+    .groups = "drop"
+  )
+
 
 # -----------------------
 # 9. Long format
@@ -1618,84 +1750,103 @@ expr_long <- keyword_sum %>%
   ) %>%
   left_join(meta, by = "sample_id")
 
-# -----------------------
-# 10. Limma analysis
-# -----------------------
-
-expr_mat <- keyword_sum %>%
-  column_to_rownames("keyword") %>%
-  as.matrix()
 
 # -----------------------
-# Align metadata to expression matrix
+# 10. Prepare data for statistical analysis
 # -----------------------
 
-meta_limma <- meta %>%
-  filter(sample_id %in% colnames(expr_mat)) %>%
-  mutate(group = factor(group, levels = c("control", "hfid", "dss", "dss_hfid"))) %>%
-  arrange(match(sample_id, colnames(expr_mat)))
-
-# reorder columns of expression matrix to match metadata
-expr_mat <- expr_mat[, meta_limma$sample_id]
-
-# -----------------------
-# Design matrix
-# -----------------------
-
-design <- model.matrix(~0 + group, data = meta_limma)
-colnames(design) <- levels(meta_limma$group)
-
-# sanity check (important)
-stopifnot(ncol(expr_mat) == nrow(design))
-
-# -----------------------
-# limma
-# -----------------------
+# Group summaries (descriptive statistics)
 group_summary <- expr_long %>%
   group_by(keyword, group) %>%
   summarise(
     mean_abundance = mean(abundance, na.rm = TRUE),
-    sd_abundance   = sd(abundance, na.rm = TRUE),
-    n = n(),
+    sd_abundance = sd(abundance, na.rm = TRUE),
+    median_abundance = median(abundance, na.rm = TRUE),
+    IQR_abundance = IQR(abundance, na.rm = TRUE),
+    n = sum(!is.na(abundance)),
     .groups = "drop"
   )
 
 
-fit <- lmFit(expr_mat, design)
+# -----------------------
+# 11. Define selected comparisons
+# -----------------------
 
-contrast_matrix <- makeContrasts(
-  control_vs_dss = control - dss,
-  control_vs_hfid = control - hfid,
-  control_vs_dss_hfid = control - dss_hfid,
-  hfid_vs_dss_hfid = hfid - dss_hfid,
-  dss_vs_dss_hfid = dss - dss_hfid,
-  levels = design
+selected_comparisons <- list(
+  c("control", "dss"),
+  c("control", "hfid"),
+  c("control", "dss_hfid"),
+  c("hfid", "dss_hfid"),
+  c("dss", "dss_hfid")
 )
 
-fit2 <- contrasts.fit(fit, contrast_matrix)
-fit2 <- eBayes(fit2)
 
-limma_stats <- bind_rows(lapply(colnames(contrast_matrix), function(coef) {
-  res <- topTable(fit2, coef = coef, number = Inf)
-  res$keyword <- rownames(res)
-  res$contrast <- coef
-  res
-}))
+# -----------------------
+# 12. Pairwise Wilcoxon tests
+# -----------------------
+
+wilcox_results <- expr_long %>%
+  group_by(keyword) %>%
+  group_modify(~ {
+    
+    map_dfr(selected_comparisons, function(comparison) {
+      
+      group1 <- comparison[1]
+      group2 <- comparison[2]
+      
+      test_data <- .x %>%
+        filter(group %in% c(group1, group2))
+      
+      test <- wilcox.test(
+        abundance ~ group,
+        data = test_data,
+        exact = FALSE
+      )
+      
+      tibble(
+        group1 = group1,
+        group2 = group2,
+        comparison = paste(group1, "vs", group2),
+        statistic = unname(test$statistic),
+        p_value = test$p.value
+      )
+    })
+  }) %>%
+  ungroup() %>%
+  group_by(keyword) %>%
+  mutate(
+    p_adj = p.adjust(p_value, method = "BH"),
+    significance = case_when(
+      p_adj < 0.001 ~ "***",
+      p_adj < 0.01 ~ "**",
+      p_adj < 0.05 ~ "*",
+      TRUE ~ "ns"
+    )
+  ) %>%
+  ungroup()
+
+print(wilcox_results)
+
+
+# -----------------------
+# 13. Export results
+# -----------------------
 
 write.xlsx(
   list(
-    limma_results = limma_stats,
+    Wilcoxon_BH_results = wilcox_results,
     keyword_sums_per_sample = keyword_sum,
     long_format = expr_long,
     group_summary = group_summary
   ),
-  file = "keyword_analysis_output.xlsx"
+  file = "keyword_analysis_output_int_wilc.xlsx",
+  overwrite = TRUE
 )
 
-# -----------------------
-# 11. Plotting
-# -----------------------
 
+# -----------------------
+# 1. Group colors
+# -----------------------
 group_colors <- c(
   control = "#0072B2",
   hfid = "#E69F00",
@@ -1703,7 +1854,19 @@ group_colors <- c(
   dss_hfid = "#009E73"
 )
 
-plot_keyword <- function(df_long, limma_df, kw){
+# -----------------------
+# 2. Standardize Wilcoxon results
+# -----------------------
+# rstatix uses p.adj; the custom wilcox.test loop used p_adj.
+if ("p.adj" %in% colnames(wilcox_results)) {
+  wilcox_results <- wilcox_results %>%
+    rename(p_adj = `p.adj`)
+}
+
+# -----------------------
+# 3. Plotting function
+# -----------------------
+plot_keyword <- function(df_long, wilcox_df, kw){
   
   library(dplyr)
   library(ggplot2)
@@ -1711,17 +1874,20 @@ plot_keyword <- function(df_long, limma_df, kw){
   library(stringr)
   
   # -----------------------
-  # 1. subset data
+  # 1. Subset data
   # -----------------------
-  d <- df_long %>% filter(keyword == kw)
+  d <- df_long %>%
+    filter(keyword == kw)
   
   if(nrow(d) == 0) return(NULL)
   
-  # ENFORCE ORDER: Convert group to factor with specific levels
-  d$group <- factor(d$group, levels = c("control", "hfid", "dss", "dss_hfid"))
+  d$group <- factor(
+    d$group,
+    levels = c("control", "hfid", "dss", "dss_hfid")
+  )
   
   # -----------------------
-  # 2. label mapping (ONLY for plotting)
+  # 2. Label mapping
   # -----------------------
   label_map <- c(
     control = "Control",
@@ -1731,54 +1897,60 @@ plot_keyword <- function(df_long, limma_df, kw){
   )
   
   # -----------------------
-  # 3. build significance table from ALL limma contrasts
+  # 3. Prepare Wilcoxon statistics
   # -----------------------
-  sig_df <- limma_df %>%
-    filter(keyword == kw, adj.P.Val < 0.05)
+  sig_df <- wilcox_df %>%
+    filter(keyword == kw) %>%
+    mutate(
+      xmin = group1,
+      xmax = group2,
+      label = case_when(
+        p_adj < 0.001 ~ "***",
+        p_adj < 0.01 ~ "**",
+        p_adj < 0.05 ~ "*",
+        TRUE ~ "ns"
+      )
+    )
   
-  parts <- stringr::str_split_fixed(sig_df$contrast, "_vs_", 2)
-  
-  sig_df$group2 <- parts[,1]
-  sig_df$group1 <- parts[,2]
-  
-  # Pass raw names to avoid duplicate ghost labels on the axis
-  sig_df$xmin <- sig_df$group1
-  sig_df$xmax <- sig_df$group2
-  
-  # Calculate the highest data point
+  # Calculate bracket heights
   base_height <- max(d$abundance, na.rm = TRUE)
+  data_range <- diff(range(d$abundance, na.rm = TRUE))
   
-  # Define a fixed step size (e.g., 10% of the max height per bracket)
-  step_size <- base_height * 0.10 
+  if (data_range == 0 || !is.finite(data_range)) {
+    data_range <- max(abs(base_height), 1)
+  }
   
-  # Stack them dynamically based on how many rows are in sig_df
-  sig_df$y.position <- (base_height * 1.05) + (seq_len(nrow(sig_df)) - 1) * step_size
+  step_size <- data_range * 0.12
   
-  sig_df$label <- ifelse(sig_df$adj.P.Val < 0.001, "***",
-                         ifelse(sig_df$adj.P.Val < 0.01, "**",
-                                ifelse(sig_df$adj.P.Val < 0.05, "*", "ns")))
+  sig_df$y.position <- base_height +
+    (seq_len(nrow(sig_df)) * step_size)
   
   # -----------------------
-  # 4. plot
+  # 4. Plot
   # -----------------------
   ggplot(d, aes(group, abundance, fill = group)) +
-    geom_boxplot(outlier.shape = NA, alpha = 0.7) +
-    geom_jitter(width = 0.15, size = 1, alpha = 0.5) +
     
-    scale_fill_manual(values = c(
-      control = "#0072B2",
-      hfid = "#E69F00",
-      dss = "#CC79A7",
-      dss_hfid = "#009E73"
-    )) +
+    geom_boxplot(
+      outlier.shape = NA,
+      alpha = 0.7
+    ) +
+    
+    geom_jitter(
+      width = 0.15,
+      size = 1,
+      alpha = 0.5
+    ) +
+    
+    scale_fill_manual(values = group_colors) +
     
     scale_x_discrete(labels = label_map) +
     
     theme_classic() +
+    
     labs(
       title = kw,
       x = NULL,
-      y = "Summed Relative Abundance"
+      y = "Relative protein abundance (%)"
     ) +
     
     ggpubr::stat_pvalue_manual(
@@ -1786,17 +1958,33 @@ plot_keyword <- function(df_long, limma_df, kw){
       label = "label",
       xmin = "xmin",
       xmax = "xmax",
-      y.position = "y.position"
+      y.position = "y.position",
+      tip.length = 0.01,
+      bracket.size = 0.4,
+      size = 4
+    ) +
+    
+    scale_y_continuous(
+      expand = expansion(mult = c(0.05, 0.10))
     )
 }
 
-p1 <- plot_keyword(expr_long, limma_stats, "Ferritin/Globin")
-p2 <- plot_keyword(expr_long, limma_stats, "Immunoglobulin")
-p3 <- plot_keyword(expr_long, limma_stats, "Proteasome")
+# -----------------------
+# 5. Generate plots
+# -----------------------
+p1 <- plot_keyword(expr_long, wilcox_results, "Ferritin/Globin")
+p2 <- plot_keyword(expr_long, wilcox_results, "Immunoglobulin")
+p3 <- plot_keyword(expr_long, wilcox_results, "Proteasome")
 
-ggsave("Ferritin_Globin.png", p1, width = 5, height = 4, dpi = 300)
-ggsave("Immunoglobulin.png", p2, width = 5, height = 4, dpi = 300)
-ggsave("Proteasome.png", p3, width = 5, height = 4, dpi = 300)
+# -----------------------
+# 6. Save plots
+# -----------------------
+ggsave("Ferritin_Globin_int.png", p1, width = 4.5, height = 4, dpi = 300)
+ggsave("Immunoglobulin_int.png", p2, width = 4.5, height = 4, dpi = 300)
+ggsave("Proteasome_int.png", p3, width = 4.5, height = 4, dpi = 300)
+
+
+
 
 ####################################################################################
 #trying to understand if dss or hfid has a stronger effect
@@ -2036,7 +2224,7 @@ pheatmap(
   border_color = NA,
   color = viridis::viridis(100, option = "D"),
   
-  main = "Proteins unique to DSS+HFiD (males)"
+  main = "Proteins unique to DSS+HFiD (females)"
 )
 
 dev.off()
