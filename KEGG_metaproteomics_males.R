@@ -19,12 +19,16 @@ metadata_file <- "metadata.csv"
 meta <- read_csv(metadata_file, show_col_types = FALSE)
 
 meta <- meta %>%
-  mutate(group = recode(group,
-                        "group1" = "dss_hfid",
-                        "group2" = "dss",
-                        "group3" = "control",
-                        "group4" = "hfid"))
-
+  mutate(
+    group = as.character(group),
+    group = dplyr::recode(
+      group,
+      "group1" = "dss_hfid",
+      "group2" = "dss",
+      "group3" = "control",
+      "group4" = "hfid"
+    )
+  )
 
 library(tidyverse)
 library(KEGGREST)
@@ -954,9 +958,9 @@ pheatmap(
   mat_ord,
   scale = "row",
   cluster_rows = TRUE,
-  cluster_cols = TRUE,
+  cluster_cols = FALSE,
   treeheight_row = 0,
-  treeheight_col = 8,
+  treeheight_col = 0,
   annotation_col = anno_ord,
   annotation_colors = group_colors,
   show_rownames = TRUE,
@@ -1308,6 +1312,36 @@ saveWorkbook(
   overwrite = TRUE
 )
 
+#### check % proteins that make it through stricted cutoff 
+
+# -----------------------------
+# Protein significance summary
+# -----------------------------
+
+# Total proteins included in the analysis
+total_proteins <- nrow(res_kegg)
+
+# Calculate counts and percentages at each threshold
+sig_summary <- tibble(
+  Threshold = c("adj.P.Val < 0.05", "adj.P.Val < 0.01"),
+  Total_proteins = total_proteins,
+  
+  Significant = c(
+    sum(res_kegg$adj.P.Val < 0.05 & abs(res_kegg$logFC) >= 2, na.rm = TRUE),
+    sum(res_kegg$adj.P.Val < 0.01 & abs(res_kegg$logFC) >= 2, na.rm = TRUE)
+  )
+) %>%
+  mutate(
+    Not_significant = Total_proteins - Significant,
+    Percent_significant = (Significant / Total_proteins) * 100,
+    Percent_not_significant = (Not_significant / Total_proteins) * 100
+  )
+
+print(sig_summary)
+
+
+
+
 ####################################################################################################################################
 ####NOW MAKING BOX PLOT OF total INTENSITY OF ALL PROTEINS BELONGING TO AMINO ACID RELEVANT PATHWAYS
 ####################################################################################################################################
@@ -1319,224 +1353,383 @@ library(ggplot2)
 library(readr)
 library(ggsignif)
 
+# ---------------------------------------------------------
+# 1. IMPORT DATA
+# ---------------------------------------------------------
+
 crosstab <- read_csv("imputed_w_taxa_kegg.csv")
 
-# -----------------------------
-# 1. Filter data & calculate sample means for STATISTICS
-# -----------------------------
-target_kegg <- "ko00471|ko00460|ko00400|ko00410|ko00473|ko00450|ko00290|ko00340|ko00280|ko01230|ko00260|ko00330|ko00380|ko00300|ko00310|ko00250|ko00220|ko00350|ko00430|ko00270|ko00480|ko00360"
+# Sample columns
+sample_cols <- colnames(crosstab)[
+  grepl("^LI", colnames(crosstab))
+]
 
-sample_cols <- colnames(crosstab)[grepl("^LI", colnames(crosstab))]
+# ---------------------------------------------------------
+# 2. DEFINE TARGET KEGG PATHWAYS
+# ---------------------------------------------------------
 
-# Convert normalized log2 intensities back to linear intensities
+target_kegg <- paste(
+  c(
+    "ko00471", "ko00460", "ko00400", "ko00410",
+    "ko00473", "ko00450", "ko00290", "ko00340",
+    "ko00280", "ko01230", "ko00260", "ko00330",
+    "ko00380", "ko00300", "ko00310", "ko00250",
+    "ko00220", "ko00350", "ko00430", "ko00270",
+    "ko00480", "ko00360"
+  ),
+  collapse = "|"
+)
+
+
+# ---------------------------------------------------------
+# 3. CONVERT LOG2 INTENSITIES TO LINEAR INTENSITIES
+# ---------------------------------------------------------
+
 crosstab_linear <- crosstab %>%
-  mutate(across(all_of(sample_cols), ~ 2^.))
+  mutate(
+    across(
+      all_of(sample_cols),
+      ~ 2^.x
+    )
+  )
 
-# Calculate relative abundance within each sample
+
+# ---------------------------------------------------------
+# 4. CALCULATE RELATIVE ABUNDANCE
+# ---------------------------------------------------------
+
 crosstab_rel <- crosstab_linear %>%
   mutate(
     across(
       all_of(sample_cols),
-      ~ . / sum(., na.rm = TRUE)
+      ~ .x / sum(.x, na.rm = TRUE)
     )
   )
 
-# Sum relative abundances for proteins in amino acid pathways
-summed_intensities <- crosstab_rel %>%
-  filter(grepl(target_kegg, KEGG_Pathway)) %>%
-  select(all_of(sample_cols)) %>%
-  colSums(na.rm = TRUE)
 
-plot_df <- data.frame(
+# ---------------------------------------------------------
+# 5. SUM RELATIVE ABUNDANCE OF TARGET KEGG PATHWAYS
+# ---------------------------------------------------------
+
+summed_intensities <- crosstab_rel %>%
+  filter(
+    str_detect(
+      coalesce(as.character(KEGG_Pathway), ""),
+      target_kegg
+    )
+  ) %>%
+  select(all_of(sample_cols)) %>%
+  summarise(
+    across(
+      everything(),
+      ~ sum(.x, na.rm = TRUE)
+    )
+  )
+
+# One observation per sample
+plot_df <- tibble(
   sample_id = names(summed_intensities),
-  total_intensity = summed_intensities
+  total_intensity = as.numeric(summed_intensities[1, ])
 ) %>%
-  left_join(meta, by = "sample_id") %>%
+  mutate(sample_id = as.character(sample_id)) %>%
+  left_join(
+    meta %>% mutate(sample_id = as.character(sample_id)),
+    by = "sample_id"
+  ) %>%
+  filter(
+    !is.na(group),
+    is.finite(total_intensity)
+  ) %>%
+  mutate(
+    group = factor(
+      group,
+      levels = c("control", "hfid", "dss", "dss_hfid")
+    ),
+    sample_label = sub("^LI", "", sample_id)
+  ) %>%
   filter(!is.na(group))
 
-plot_df$group <- factor(plot_df$group, levels = c("control", "hfid", "dss", "dss_hfid"))
 
-# -----------------------------
-# 2. Run limma stats on sample SUMS
-# -----------------------------
-expr_sum_matrix <- matrix(plot_df$total_intensity, nrow = 1)
-colnames(expr_sum_matrix) <- plot_df$sample_id
+# Check sample numbers
+print(plot_df %>% count(group))
 
-design_sum <- model.matrix(~ 0 + group, data = plot_df)
-colnames(design_sum) <- levels(plot_df$group)
+# Check that all four groups are represented
+stopifnot(nlevels(droplevels(plot_df$group)) == 4)
 
-fit_sum <- lmFit(expr_sum_matrix, design_sum)
 
-contrast_matrix_sum <- makeContrasts(
-  dss_hfid_vs_hfid = dss_hfid - hfid,
-  dss_hfid_vs_control = dss_hfid - control,
-  dss_vs_control = dss - control,
-  dss_hfid_vs_dss = dss_hfid - dss,      
-  levels = design_sum
+# ---------------------------------------------------------
+# 6. KRUSKAL-WALLIS TEST
+# ---------------------------------------------------------
+
+kruskal_results <- kruskal.test(
+  total_intensity ~ group,
+  data = plot_df
 )
 
-fit2_sum <- contrasts.fit(fit_sum, contrast_matrix_sum)
-fit2_sum <- eBayes(fit2_sum)
+print(kruskal_results)
 
-pvals <- fit2_sum$p.value[1, ]
+# Extract statistics
+kruskal_chisq <- unname(kruskal_results$statistic)
+kruskal_df <- unname(kruskal_results$parameter)
+kruskal_p <- kruskal_results$p.value
 
-# -----------------------------
-# 6. SAVE STATS TO EXCEL
-# -----------------------------
+# Create export table
+kruskal_table <- data.frame(
+  Test = "Kruskal-Wallis",
+  Chi_squared = kruskal_chisq,
+  Degrees_of_freedom = kruskal_df,
+  P_value = kruskal_p
+)
 
-# Raw summed intensity for every sample
+# ---------------------------------------------------------
+# 8. PAIRWISE WILCOXON TESTS WITH BH CORRECTION
+# ---------------------------------------------------------
+
+wilcox_results <- plot_df %>%
+  pairwise_wilcox_test(
+    total_intensity ~ group,
+    p.adjust.method = "BH",
+    exact = FALSE
+  )
+
+print(wilcox_results)
+
+# Retain only significant comparisons for plotting
+sig_annotations <- wilcox_results %>%
+  filter(p.adj < 0.05) %>%
+  mutate(
+    p_label = case_when(
+      p.adj < 0.001 ~ "***",
+      p.adj < 0.01  ~ "**",
+      p.adj < 0.05  ~ "*",
+      TRUE ~ ""
+    )
+  )
+
+# ---------------------------------------------------------
+# 9. SAVE STATISTICAL RESULTS TO EXCEL
+# ---------------------------------------------------------
+
+# Individual sample values
 sample_values <- plot_df %>%
   arrange(group) %>%
-  select(sample_id, group, total_intensity)
+  select(
+    sample_id,
+    group,
+    total_intensity
+  )
 
-# Summary statistics
+# Group summary statistics
 group_summary <- plot_df %>%
   group_by(group) %>%
   summarise(
     n = n(),
-    Mean = mean(total_intensity),
-    SD = sd(total_intensity),
-    SEM = SD/sqrt(n()),
-    Median = median(total_intensity),
-    Min = min(total_intensity),
-    Max = max(total_intensity),
+    Mean = mean(total_intensity, na.rm = TRUE),
+    SD = sd(total_intensity, na.rm = TRUE),
+    SEM = SD / sqrt(n),
+    Median = median(total_intensity, na.rm = TRUE),
+    IQR = IQR(total_intensity, na.rm = TRUE),
+    Min = min(total_intensity, na.rm = TRUE),
+    Max = max(total_intensity, na.rm = TRUE),
     .groups = "drop"
   )
 
-# Limma statistics
-coef_names <- colnames(contrast_matrix_sum)
-
-stats_list <- lapply(coef_names, function(coef){
-  
-  res <- topTable(fit2_sum,
-                  coef = coef,
-                  number = Inf)
-  
-  res$Contrast <- coef
-  
-  res %>%
-    select(
-      Contrast,
-      logFC,
-      AveExpr,
-      t,
-      P.Value,
-      adj.P.Val,
-      B
-    )
-  
-})
-
-limma_stats <- bind_rows(stats_list)
-
-# Write workbook
-write_xlsx(
+# Save all results
+write.xlsx(
   list(
     Sample_Values = sample_values,
     Group_Summary = group_summary,
-    Limma_Statistics = limma_stats
+    Kruskal_Wallis = kruskal_table,
+    Wilcoxon_All = wilcox_results,
+    Wilcoxon_Significant = sig_annotations
   ),
-  path = "aa_pathway_stats_imp.xlsx"
+  file = "all_AA_pathway_stats_Kruskal_Wallis_Wilcoxon_BH.xlsx",
+  overwrite = TRUE
 )
 
-# -----------------------------
-# 3. Update factor levels (No pivot_longer needed!)
-# -----------------------------
-plot_df$group <- factor(
-  plot_df$group, 
-  levels = c("control", "hfid", "dss", "dss_hfid"),
-  labels = c("Control", "HFiD", "DSS", "DSS+HFiD")
+
+# ---------------------------------------------------------
+# 10. DEFINE PLOT COLORS
+# ---------------------------------------------------------
+
+group_colors <- c(
+  "control"  = "#0072B2",
+  "hfid"     = "#E69F00",
+  "dss"      = "#CC79A7",
+  "dss_hfid" = "#009E73"
 )
 
-# -----------------------------
-# 1. Update the p-value formatting function to ONLY return asterisks
-# -----------------------------
-format_pval <- function(p) {
-  if (p < 0.001) return("***")
-  if (p < 0.01)  return("**")
-  if (p < 0.05)  return("*")
-  return("")
+group_labels <- c(
+  "control"  = "Control",
+  "hfid"     = "HFiD",
+  "dss"      = "DSS",
+  "dss_hfid" = "DSS+HFiD"
+)
+
+
+# ---------------------------------------------------------
+# 11. PREPARE ANNOTATION POSITIONS
+# ---------------------------------------------------------
+
+data_range <- diff(range(plot_df$total_intensity))
+
+if (data_range == 0) {
+  data_range <- max(abs(plot_df$total_intensity), 1) * 0.1
 }
 
-# -----------------------------
-# 2. Re-filter for significant comparisons
-# -----------------------------
-# (Your existing code to calculate sig_pairs and sig_annotations remains the same)
-# The sapply(all_pvals[sig_indices], format_pval) will now return only the symbols.
+max_y <- max(plot_df$total_intensity, na.rm = TRUE)
 
-# -----------------------------
-# 3. Generate the box plot
-# -----------------------------
-p_box <- ggplot(plot_df, aes(x = group, y = total_intensity, fill = group)) +
-  geom_boxplot(alpha = 0.8, outlier.shape = NA, color = "black") +
-  geom_jitter(width = 0.15, size = 2.5, alpha = 0.8, color = "black") +
-  scale_fill_manual(values = c(
-    "Control"  = "#0072B2", 
-    "HFiD"     = "#E69F00", 
-    "DSS"      = "#CC79A7", 
-    "DSS+HFiD" = "#009E73"
-  ))
-
-# -----------------------------
-# Create significance annotations
-# -----------------------------
-
-all_pvals <- fit2_sum$p.value[1, ]
-
-comparison_names <- list(
-  c("HFiD", "DSS+HFiD"),
-  c("Control", "DSS+HFiD"),
-  c("Control", "DSS"),
-  c("DSS", "DSS+HFiD")
-)
-
-format_pval <- function(p) {
-  if (p < 0.001) "***"
-  else if (p < 0.01) "**"
-  else if (p < 0.05) "*"
-  else ""
-}
-
-sig_idx <- which(all_pvals < 0.05)
-
-sig_pairs <- comparison_names[sig_idx]
-sig_annotations <- sapply(all_pvals[sig_idx], format_pval)
-
-# Add brackets with asterisk-only annotations
-if (length(sig_pairs) > 0) {
-  p_box <- p_box + 
-    geom_signif(
-      comparisons = sig_pairs,
-      annotations = sig_annotations, # Now contains only "***", "**", or "*"
-      step_increase = 0.12,  
-      margin_top = 0.05,
-      textsize = 5,                  # Slightly larger text for visibility
-      vjust = -0.2
+# Assign separate heights to significant brackets
+if (nrow(sig_annotations) > 0) {
+  
+  sig_annotations <- sig_annotations %>%
+    arrange(group1, group2) %>%
+    mutate(
+      y.position = max_y +
+        0.10 * data_range * row_number()
     )
+  
+  bracket_top <- max(sig_annotations$y.position)
+  
+} else {
+  
+  bracket_top <- max_y
+  
 }
 
-p_box <- p_box + 
-  theme_classic(base_size = 13) +
-  theme(
-    legend.position = "none",
-    axis.text.x = element_text(face = "bold", color = "black"),
-    axis.text.y = element_text(color = "black"),
-    plot.title = element_text(face = "bold")
+# Overall Kruskal-Wallis annotation
+kruskal_label <- paste0(
+  "Kruskal-Wallis: \u03C7\u00B2(",
+  kruskal_df,
+  ") = ",
+  round(kruskal_chisq, 2),
+  ", p = ",
+  formatC(kruskal_p, format = "e", digits = 2)
+)
+
+kruskal_y <- bracket_top + 0.18 * data_range
+
+plot_top <- kruskal_y + 0.12 * data_range
+
+# ---------------------------------------------------------
+# 12. GENERATE BOXPLOT
+# ---------------------------------------------------------
+
+p_box <- ggplot(
+  plot_df,
+  aes(
+    x = group,
+    y = total_intensity,
+    fill = group
+  )
+) +
+  
+  # Boxplots
+  geom_boxplot(
+    alpha = 0.8,
+    outlier.shape = NA,
+    color = "black",
+    width = 0.65
   ) +
+  #geom_jitter(
+  #  width = 0.15,
+  #  size = 2.5,
+  #  shape = 21,
+  # fill = "black",
+  #  color = "black",
+  #  alpha = 0.8
+  #) +
+  
+  # Individual sample labels
+  geom_text(
+    aes(label = sample_label),
+   position = position_jitter(
+     width = 0.15,
+     height = 0,
+     seed = 123
+   ),
+   size = 3,
+   color = "black"
+  ) +
+  
+  # Group colors
+  scale_fill_manual(
+    values = group_colors,
+    labels = group_labels
+  ) +
+  
+  scale_x_discrete(
+    labels = group_labels
+  ) +
+  
+  # Axis labels
   labs(
-    title = "Arginine and glutamate metabolizing proteins",
+    title = "All amino acid metabolism proteins",
     x = "Experimental Group",
     y = "Protein relative abundance"
+  ) +
+  
+  theme_classic(base_size = 13) +
+  
+  theme(
+    legend.position = "none",
+    axis.text.x = element_text(
+      face = "bold",
+      color = "black"
+    ),
+    axis.text.y = element_text(
+      color = "black"
+    ),
+    axis.title = element_text(
+      color = "black"
+    ),
+    plot.title = element_text(
+      face = "bold"
+    )
   )
+
+
+# ---------------------------------------------------------
+# 13. ADD SIGNIFICANCE BRACKETS
+# ---------------------------------------------------------
+
+if (nrow(sig_annotations) > 0) {
+  
+  p_box <- p_box +
+    ggpubr::stat_pvalue_manual(
+      sig_annotations,
+      label = "p_label",
+      xmin = "group1",
+      xmax = "group2",
+      y.position = "y.position",
+      tip.length = 0.01,
+      bracket.size = 0.4,
+      size = 5,
+      hide.ns = TRUE
+    )
+  
+}
+
+# ---------------------------------------------------------
+# 15. DISPLAY AND SAVE FINAL PLOT
+# ---------------------------------------------------------
 
 print(p_box)
 
+
 ggsave(
-  "arginine_glutamate_pathway_proteins_boxplot_sum_imp.png",
+  "all_AA_pathway_proteins_boxplot_sum_ID.png",
   p_box,
-  width=5,
-  height=5.5,
-  dpi=600
+  width = 5,
+  height = 6,
+  dpi = 600
+)
+
+ggsave(
+  "all_AA_pathway_proteins_boxplot_sum_ID.pdf",
+  p_box,
+  width = 5,
+  height = 6
 )
 
 ####################################################################################################################################
@@ -1560,436 +1753,758 @@ target_kegg <- "\\b(ko00051|ko00052)\\b"
 
 sample_cols <- colnames(crosstab)[grepl("^LI", colnames(crosstab))]
 
-# Convert normalized log2 intensities back to linear intensities
-crosstab_linear <- crosstab %>%
-  mutate(across(all_of(sample_cols), ~ 2^.))
 
-# Calculate relative abundance within each sample
+
+# ---------------------------------------------------------
+# 3. CONVERT LOG2 INTENSITIES TO LINEAR INTENSITIES
+# ---------------------------------------------------------
+
+crosstab_linear <- crosstab %>%
+  mutate(
+    across(
+      all_of(sample_cols),
+      ~ 2^.x
+    )
+  )
+
+
+# ---------------------------------------------------------
+# 4. CALCULATE RELATIVE ABUNDANCE
+# ---------------------------------------------------------
+
 crosstab_rel <- crosstab_linear %>%
   mutate(
     across(
       all_of(sample_cols),
-      ~ . / sum(., na.rm = TRUE)
+      ~ .x / sum(.x, na.rm = TRUE)
     )
   )
 
-# Sum relative abundances for proteins in amino acid pathways
-summed_intensities <- crosstab_rel %>%
-  filter(grepl(target_kegg, KEGG_Pathway)) %>%
-  select(all_of(sample_cols)) %>%
-  colSums(na.rm = TRUE)
 
-plot_df <- data.frame(
+# ---------------------------------------------------------
+# 5. SUM RELATIVE ABUNDANCE OF TARGET KEGG PATHWAYS
+# ---------------------------------------------------------
+
+summed_intensities <- crosstab_rel %>%
+  filter(
+    str_detect(
+      coalesce(as.character(KEGG_Pathway), ""),
+      target_kegg
+    )
+  ) %>%
+  select(all_of(sample_cols)) %>%
+  summarise(
+    across(
+      everything(),
+      ~ sum(.x, na.rm = TRUE)
+    )
+  )
+
+# One observation per sample
+plot_df <- tibble(
   sample_id = names(summed_intensities),
-  total_intensity = summed_intensities
+  total_intensity = as.numeric(summed_intensities[1, ])
 ) %>%
-  left_join(meta, by = "sample_id") %>%
+  mutate(sample_id = as.character(sample_id)) %>%
+  left_join(
+    meta %>% mutate(sample_id = as.character(sample_id)),
+    by = "sample_id"
+  ) %>%
+  filter(
+    !is.na(group),
+    is.finite(total_intensity)
+  ) %>%
+  mutate(
+    group = factor(
+      group,
+      levels = c("control", "hfid", "dss", "dss_hfid")
+    ),
+    sample_label = sub("^LI", "", sample_id)
+  ) %>%
   filter(!is.na(group))
 
-plot_df$group <- factor(plot_df$group, levels = c("control", "hfid", "dss", "dss_hfid"))
 
-# -----------------------------
-# 2. Run limma stats on sample SUMS
-# -----------------------------
-expr_sum_matrix <- matrix(plot_df$total_intensity, nrow = 1)
-colnames(expr_sum_matrix) <- plot_df$sample_id
+# Check sample numbers
+print(plot_df %>% count(group))
 
-design_sum <- model.matrix(~ 0 + group, data = plot_df)
-colnames(design_sum) <- levels(plot_df$group)
+# Check that all four groups are represented
+stopifnot(nlevels(droplevels(plot_df$group)) == 4)
 
-fit_sum <- lmFit(expr_sum_matrix, design_sum)
 
-contrast_matrix_sum <- makeContrasts(
-  dss_hfid_vs_hfid = dss_hfid - hfid,
-  dss_hfid_vs_control = dss_hfid - control,
-  dss_vs_control = dss - control,
-  dss_hfid_vs_dss = dss_hfid - dss,      
-  levels = design_sum
+
+# ---------------------------------------------------------
+# 6. KRUSKAL-WALLIS TEST
+# ---------------------------------------------------------
+
+kruskal_results <- kruskal.test(
+  total_intensity ~ group,
+  data = plot_df
 )
 
-fit2_sum <- contrasts.fit(fit_sum, contrast_matrix_sum)
-fit2_sum <- eBayes(fit2_sum)
+print(kruskal_results)
 
-pvals <- fit2_sum$p.value[1, ]
+# Extract statistics
+kruskal_chisq <- unname(kruskal_results$statistic)
+kruskal_df <- unname(kruskal_results$parameter)
+kruskal_p <- kruskal_results$p.value
 
-# -----------------------------
-# 6. SAVE STATS TO EXCEL
-# -----------------------------
+# Create export table
+kruskal_table <- data.frame(
+  Test = "Kruskal-Wallis",
+  Chi_squared = kruskal_chisq,
+  Degrees_of_freedom = kruskal_df,
+  P_value = kruskal_p
+)
 
-# Raw summed intensity for every sample
+# ---------------------------------------------------------
+# 8. PAIRWISE WILCOXON TESTS WITH BH CORRECTION
+# ---------------------------------------------------------
+
+wilcox_results <- plot_df %>%
+  pairwise_wilcox_test(
+    total_intensity ~ group,
+    p.adjust.method = "BH",
+    exact = FALSE
+  )
+
+print(wilcox_results)
+
+# Retain only significant comparisons for plotting
+sig_annotations <- wilcox_results %>%
+  filter(p.adj < 0.05) %>%
+  mutate(
+    p_label = case_when(
+      p.adj < 0.001 ~ "***",
+      p.adj < 0.01  ~ "**",
+      p.adj < 0.05  ~ "*",
+      TRUE ~ ""
+    )
+  )
+
+# ---------------------------------------------------------
+# 9. SAVE STATISTICAL RESULTS TO EXCEL
+# ---------------------------------------------------------
+
+# Individual sample values
 sample_values <- plot_df %>%
   arrange(group) %>%
-  select(sample_id, group, total_intensity)
+  select(
+    sample_id,
+    group,
+    total_intensity
+  )
 
-# Summary statistics
+# Group summary statistics
 group_summary <- plot_df %>%
   group_by(group) %>%
   summarise(
     n = n(),
-    Mean = mean(total_intensity),
-    SD = sd(total_intensity),
-    SEM = SD/sqrt(n()),
-    Median = median(total_intensity),
-    Min = min(total_intensity),
-    Max = max(total_intensity),
+    Mean = mean(total_intensity, na.rm = TRUE),
+    SD = sd(total_intensity, na.rm = TRUE),
+    SEM = SD / sqrt(n),
+    Median = median(total_intensity, na.rm = TRUE),
+    IQR = IQR(total_intensity, na.rm = TRUE),
+    Min = min(total_intensity, na.rm = TRUE),
+    Max = max(total_intensity, na.rm = TRUE),
     .groups = "drop"
   )
 
-# Limma statistics
-coef_names <- colnames(contrast_matrix_sum)
-
-stats_list <- lapply(coef_names, function(coef){
-  
-  res <- topTable(fit2_sum,
-                  coef = coef,
-                  number = Inf)
-  
-  res$Contrast <- coef
-  
-  res %>%
-    select(
-      Contrast,
-      logFC,
-      AveExpr,
-      t,
-      P.Value,
-      adj.P.Val,
-      B
-    )
-  
-})
-
-limma_stats <- bind_rows(stats_list)
-
-# Write workbook
-write_xlsx(
+# Save all results
+write.xlsx(
   list(
     Sample_Values = sample_values,
     Group_Summary = group_summary,
-    Limma_Statistics = limma_stats
+    Kruskal_Wallis = kruskal_table,
+    Wilcoxon_All = wilcox_results,
+    Wilcoxon_Significant = sig_annotations
   ),
-  path = "51_52_pathway_stats_imp.xlsx"
+  file = "catb_51_52_pathway_stats_Kruskal_Wallis_Wilcoxon_BH.xlsx",
+  overwrite = TRUE
 )
 
-# -----------------------------
-# 3. Update factor levels (No pivot_longer needed!)
-# -----------------------------
-plot_df$group <- factor(
-  plot_df$group, 
-  levels = c("control", "hfid", "dss", "dss_hfid"),
-  labels = c("Control", "HFiD", "DSS", "DSS+HFiD")
+
+# ---------------------------------------------------------
+# 10. DEFINE PLOT COLORS
+# ---------------------------------------------------------
+
+group_colors <- c(
+  "control"  = "#0072B2",
+  "hfid"     = "#E69F00",
+  "dss"      = "#CC79A7",
+  "dss_hfid" = "#009E73"
 )
 
-# -----------------------------
-# 1. Update the p-value formatting function to ONLY return asterisks
-# -----------------------------
-format_pval <- function(p) {
-  if (p < 0.001) return("***")
-  if (p < 0.01)  return("**")
-  if (p < 0.05)  return("*")
-  return("")
+group_labels <- c(
+  "control"  = "Control",
+  "hfid"     = "HFiD",
+  "dss"      = "DSS",
+  "dss_hfid" = "DSS+HFiD"
+)
+
+
+# ---------------------------------------------------------
+# 11. PREPARE ANNOTATION POSITIONS
+# ---------------------------------------------------------
+
+data_range <- diff(range(plot_df$total_intensity))
+
+if (data_range == 0) {
+  data_range <- max(abs(plot_df$total_intensity), 1) * 0.1
 }
 
+max_y <- max(plot_df$total_intensity, na.rm = TRUE)
 
-# -----------------------------
-# 3. Generate the box plot
-# -----------------------------
-p_box <- ggplot(plot_df, aes(x = group, y = total_intensity, fill = group)) +
-  geom_boxplot(alpha = 0.8, outlier.shape = NA, color = "black") +
-  geom_jitter(width = 0.15, size = 2.5, alpha = 0.8, color = "black") +
-  scale_fill_manual(values = c(
-    "Control"  = "#0072B2", 
-    "HFiD"     = "#E69F00", 
-    "DSS"      = "#CC79A7", 
-    "DSS+HFiD" = "#009E73"
-  ))
-
-# -----------------------------
-# Create significance annotations
-# -----------------------------
-
-all_pvals <- fit2_sum$p.value[1, ]
-
-comparison_names <- list(
-  c("HFiD", "DSS+HFiD"),
-  c("Control", "DSS+HFiD"),
-  c("Control", "DSS"),
-  c("DSS", "DSS+HFiD")
-)
-
-format_pval <- function(p) {
-  if (p < 0.001) "***"
-  else if (p < 0.01) "**"
-  else if (p < 0.05) "*"
-  else ""
-}
-
-sig_idx <- which(all_pvals < 0.05)
-
-sig_pairs <- comparison_names[sig_idx]
-sig_annotations <- sapply(all_pvals[sig_idx], format_pval)
-
-# Add brackets with asterisk-only annotations
-if (length(sig_pairs) > 0) {
-  p_box <- p_box + 
-    geom_signif(
-      comparisons = sig_pairs,
-      annotations = sig_annotations, # Now contains only "***", "**", or "*"
-      step_increase = 0.12,  
-      margin_top = 0.05,
-      textsize = 5,                  # Slightly larger text for visibility
-      vjust = -0.2
+# Assign separate heights to significant brackets
+if (nrow(sig_annotations) > 0) {
+  
+  sig_annotations <- sig_annotations %>%
+    arrange(group1, group2) %>%
+    mutate(
+      y.position = max_y +
+        0.10 * data_range * row_number()
     )
+  
+  bracket_top <- max(sig_annotations$y.position)
+  
+} else {
+  
+  bracket_top <- max_y
+  
 }
 
-p_box <- p_box + 
-  theme_classic(base_size = 13) +
-  theme(
-    legend.position = "none",
-    axis.text.x = element_text(face = "bold", color = "black"),
-    axis.text.y = element_text(color = "black"),
-    plot.title = element_text(face = "bold")
+# Overall Kruskal-Wallis annotation
+kruskal_label <- paste0(
+  "Kruskal-Wallis: \u03C7\u00B2(",
+  kruskal_df,
+  ") = ",
+  round(kruskal_chisq, 2),
+  ", p = ",
+  formatC(kruskal_p, format = "e", digits = 2)
+)
+
+kruskal_y <- bracket_top + 0.18 * data_range
+
+plot_top <- kruskal_y + 0.12 * data_range
+
+# ---------------------------------------------------------
+# 12. GENERATE BOXPLOT
+# ---------------------------------------------------------
+
+p_box <- ggplot(
+  plot_df,
+  aes(
+    x = group,
+    y = total_intensity,
+    fill = group
+  )
+) +
+  
+  # Boxplots
+  geom_boxplot(
+    alpha = 0.8,
+    outlier.shape = NA,
+    color = "black",
+    width = 0.65
   ) +
+  geom_jitter(
+    width = 0.15,
+    size = 2.5,
+    shape = 21,
+    fill = "black",
+    color = "black",
+    alpha = 0.8
+  ) +
+  
+  # Individual sample labels
+  #geom_text(
+  #  aes(label = sample_label),
+  # position = position_jitter(
+  #   width = 0.15,
+  #   height = 0,
+  #   seed = 123
+  # ),
+  # size = 3,
+  # color = "black"
+  #) +
+  
+  # Group colors
+  scale_fill_manual(
+    values = group_colors,
+    labels = group_labels
+  ) +
+  
+  scale_x_discrete(
+    labels = group_labels
+  ) +
+  
+  # Axis labels
   labs(
-    title = "ko00051 and ko00052 metabolizing proteins",
+    title = "All carb metabolism proteins",
     x = "Experimental Group",
     y = "Protein relative abundance"
+  ) +
+  
+  theme_classic(base_size = 13) +
+  
+  theme(
+    legend.position = "none",
+    axis.text.x = element_text(
+      face = "bold",
+      color = "black"
+    ),
+    axis.text.y = element_text(
+      color = "black"
+    ),
+    axis.title = element_text(
+      color = "black"
+    ),
+    plot.title = element_text(
+      face = "bold"
+    )
   )
+
+
+# ---------------------------------------------------------
+# 13. ADD SIGNIFICANCE BRACKETS
+# ---------------------------------------------------------
+
+if (nrow(sig_annotations) > 0) {
+  
+  p_box <- p_box +
+    ggpubr::stat_pvalue_manual(
+      sig_annotations,
+      label = "p_label",
+      xmin = "group1",
+      xmax = "group2",
+      y.position = "y.position",
+      tip.length = 0.01,
+      bracket.size = 0.4,
+      size = 5,
+      hide.ns = TRUE
+    )
+  
+}
+
+# ---------------------------------------------------------
+# 15. DISPLAY AND SAVE FINAL PLOT
+# ---------------------------------------------------------
 
 print(p_box)
 
+
 ggsave(
-  "51_52_pathway_proteins_boxplot_sum_imp.png",
+  "51_52_pathway_proteins_boxplot_sum_imp_ID_new.png",
   p_box,
-  width=5,
-  height=5.5,
-  dpi=600
+  width = 6,
+  height = 6,
+  dpi = 600
 )
+
+ggsave(
+  "51_52_carb_pathway_proteins_boxplot_sum_imp_ID_new.pdf",
+  p_box,
+  width = 6,
+  height = 6
+)
+
 
 ####################################################################################################################################
 ####NOW MAKING BOX PLOT OF total INTENSITY OF ALL PROTEINS BELONGING TO all carb relevant pathways 
 ####################################################################################################################################
-library(dplyr)
-library(tidyr)
-library(tibble)
-library(limma)
-library(ggplot2)
+
+# ---------------------------------------------------------
+# 0. LOAD PACKAGES
+# ---------------------------------------------------------
+
+library(tidyverse)
 library(readr)
-library(ggsignif)
+library(ggplot2)
+library(car)
+library(rstatix)
+library(ggpubr)
+library(openxlsx)
+
+
+# ---------------------------------------------------------
+# 1. IMPORT DATA
+# ---------------------------------------------------------
 
 crosstab <- read_csv("imputed_w_taxa_kegg.csv")
 
-# -----------------------------
-# 1. Filter data & calculate sample means for STATISTICS
-# -----------------------------
-target_kegg <- "ko00630|ko00650|ko00640|ko00500|ko01210|ko00053|ko00660|ko00660|ko00562|ko00020|ko00052|ko00010|ko00051|ko00030|ko00040|ko00620"
+# Sample columns
+sample_cols <- colnames(crosstab)[
+  grepl("^LI", colnames(crosstab))
+]
 
-sample_cols <- colnames(crosstab)[grepl("^LI", colnames(crosstab))]
 
-# Convert normalized log2 intensities back to linear intensities
+# ---------------------------------------------------------
+# 2. DEFINE TARGET KEGG PATHWAYS
+# ---------------------------------------------------------
+
+target_kegg <- paste(
+  c(
+    "ko00630", "ko00650", "ko00640", "ko00500",
+    "ko01210", "ko00053", "ko00660", "ko00562",
+    "ko00020", "ko00052", "ko00010", "ko00051",
+    "ko00030", "ko00040", "ko00620"
+  ),
+  collapse = "|"
+)
+
+
+# ---------------------------------------------------------
+# 3. CONVERT LOG2 INTENSITIES TO LINEAR INTENSITIES
+# ---------------------------------------------------------
+
 crosstab_linear <- crosstab %>%
-  mutate(across(all_of(sample_cols), ~ 2^.))
+  mutate(
+    across(
+      all_of(sample_cols),
+      ~ 2^.x
+    )
+  )
 
-# Calculate relative abundance within each sample
+
+# ---------------------------------------------------------
+# 4. CALCULATE RELATIVE ABUNDANCE
+# ---------------------------------------------------------
+
 crosstab_rel <- crosstab_linear %>%
   mutate(
     across(
       all_of(sample_cols),
-      ~ . / sum(., na.rm = TRUE)
+      ~ .x / sum(.x, na.rm = TRUE)
     )
   )
 
-# Sum relative abundances for proteins in amino acid pathways
-summed_intensities <- crosstab_rel %>%
-  filter(grepl(target_kegg, KEGG_Pathway)) %>%
-  select(all_of(sample_cols)) %>%
-  colSums(na.rm = TRUE)
 
-plot_df <- data.frame(
+# ---------------------------------------------------------
+# 5. SUM RELATIVE ABUNDANCE OF TARGET KEGG PATHWAYS
+# ---------------------------------------------------------
+
+summed_intensities <- crosstab_rel %>%
+  filter(
+    str_detect(
+      coalesce(as.character(KEGG_Pathway), ""),
+      target_kegg
+    )
+  ) %>%
+  select(all_of(sample_cols)) %>%
+  summarise(
+    across(
+      everything(),
+      ~ sum(.x, na.rm = TRUE)
+    )
+  )
+
+# One observation per sample
+plot_df <- tibble(
   sample_id = names(summed_intensities),
-  total_intensity = summed_intensities
+  total_intensity = as.numeric(summed_intensities[1, ])
 ) %>%
-  left_join(meta, by = "sample_id") %>%
+  mutate(sample_id = as.character(sample_id)) %>%
+  left_join(
+    meta %>% mutate(sample_id = as.character(sample_id)),
+    by = "sample_id"
+  ) %>%
+  filter(
+    !is.na(group),
+    is.finite(total_intensity)
+  ) %>%
+  mutate(
+    group = factor(
+      group,
+      levels = c("control", "hfid", "dss", "dss_hfid")
+    ),
+    sample_label = sub("^LI", "", sample_id)
+  ) %>%
   filter(!is.na(group))
 
-plot_df$group <- factor(plot_df$group, levels = c("control", "hfid", "dss", "dss_hfid"))
 
-# -----------------------------
-# 2. Run limma stats on sample SUMS
-# -----------------------------
-expr_sum_matrix <- matrix(plot_df$total_intensity, nrow = 1)
-colnames(expr_sum_matrix) <- plot_df$sample_id
+# Check sample numbers
+print(plot_df %>% count(group))
 
-design_sum <- model.matrix(~ 0 + group, data = plot_df)
-colnames(design_sum) <- levels(plot_df$group)
+# Check that all four groups are represented
+stopifnot(nlevels(droplevels(plot_df$group)) == 4)
 
-fit_sum <- lmFit(expr_sum_matrix, design_sum)
 
-contrast_matrix_sum <- makeContrasts(
-  dss_hfid_vs_hfid = dss_hfid - hfid,
-  dss_hfid_vs_control = dss_hfid - control,
-  dss_vs_control = dss - control,
-  dss_hfid_vs_dss = dss_hfid - dss,      
-  levels = design_sum
+
+
+# ---------------------------------------------------------
+# 6. KRUSKAL-WALLIS TEST
+# ---------------------------------------------------------
+
+kruskal_results <- kruskal.test(
+  total_intensity ~ group,
+  data = plot_df
 )
 
-fit2_sum <- contrasts.fit(fit_sum, contrast_matrix_sum)
-fit2_sum <- eBayes(fit2_sum)
+print(kruskal_results)
 
-pvals <- fit2_sum$p.value[1, ]
+# Extract statistics
+kruskal_chisq <- unname(kruskal_results$statistic)
+kruskal_df <- unname(kruskal_results$parameter)
+kruskal_p <- kruskal_results$p.value
 
-# -----------------------------
-# 6. SAVE STATS TO EXCEL
-# -----------------------------
+# Create export table
+kruskal_table <- data.frame(
+  Test = "Kruskal-Wallis",
+  Chi_squared = kruskal_chisq,
+  Degrees_of_freedom = kruskal_df,
+  P_value = kruskal_p
+)
 
-# Raw summed intensity for every sample
+# ---------------------------------------------------------
+# 8. PAIRWISE WILCOXON TESTS WITH BH CORRECTION
+# ---------------------------------------------------------
+
+wilcox_results <- plot_df %>%
+  pairwise_wilcox_test(
+    total_intensity ~ group,
+    p.adjust.method = "BH",
+    exact = FALSE
+  )
+
+print(wilcox_results)
+
+# Retain only significant comparisons for plotting
+sig_annotations <- wilcox_results %>%
+  filter(p.adj < 0.05) %>%
+  mutate(
+    p_label = case_when(
+      p.adj < 0.001 ~ "***",
+      p.adj < 0.01  ~ "**",
+      p.adj < 0.05  ~ "*",
+      TRUE ~ ""
+    )
+  )
+
+# ---------------------------------------------------------
+# 9. SAVE STATISTICAL RESULTS TO EXCEL
+# ---------------------------------------------------------
+
+# Individual sample values
 sample_values <- plot_df %>%
   arrange(group) %>%
-  select(sample_id, group, total_intensity)
+  select(
+    sample_id,
+    group,
+    total_intensity
+  )
 
-# Summary statistics
+# Group summary statistics
 group_summary <- plot_df %>%
   group_by(group) %>%
   summarise(
     n = n(),
-    Mean = mean(total_intensity),
-    SD = sd(total_intensity),
-    SEM = SD/sqrt(n()),
-    Median = median(total_intensity),
-    Min = min(total_intensity),
-    Max = max(total_intensity),
+    Mean = mean(total_intensity, na.rm = TRUE),
+    SD = sd(total_intensity, na.rm = TRUE),
+    SEM = SD / sqrt(n),
+    Median = median(total_intensity, na.rm = TRUE),
+    IQR = IQR(total_intensity, na.rm = TRUE),
+    Min = min(total_intensity, na.rm = TRUE),
+    Max = max(total_intensity, na.rm = TRUE),
     .groups = "drop"
   )
 
-# Limma statistics
-coef_names <- colnames(contrast_matrix_sum)
-
-stats_list <- lapply(coef_names, function(coef){
-  
-  res <- topTable(fit2_sum,
-                  coef = coef,
-                  number = Inf)
-  
-  res$Contrast <- coef
-  
-  res %>%
-    select(
-      Contrast,
-      logFC,
-      AveExpr,
-      t,
-      P.Value,
-      adj.P.Val,
-      B
-    )
-  
-})
-
-limma_stats <- bind_rows(stats_list)
-
-# Write workbook
-write_xlsx(
+# Save all results
+write.xlsx(
   list(
     Sample_Values = sample_values,
     Group_Summary = group_summary,
-    Limma_Statistics = limma_stats
+    Kruskal_Wallis = kruskal_table,
+    Wilcoxon_All = wilcox_results,
+    Wilcoxon_Significant = sig_annotations
   ),
-  path = "all_carb_pathway_stats_imp.xlsx"
+  file = "all_carb_pathway_stats_Kruskal_Wallis_Wilcoxon_BH.xlsx",
+  overwrite = TRUE
 )
 
-# -----------------------------
-# 3. Update factor levels (No pivot_longer needed!)
-# -----------------------------
-plot_df$group <- factor(
-  plot_df$group, 
-  levels = c("control", "hfid", "dss", "dss_hfid"),
-  labels = c("Control", "HFiD", "DSS", "DSS+HFiD")
+
+# ---------------------------------------------------------
+# 10. DEFINE PLOT COLORS
+# ---------------------------------------------------------
+
+group_colors <- c(
+  "control"  = "#0072B2",
+  "hfid"     = "#E69F00",
+  "dss"      = "#CC79A7",
+  "dss_hfid" = "#009E73"
 )
 
-# -----------------------------
-# 1. Update the p-value formatting function to ONLY return asterisks
-# -----------------------------
-format_pval <- function(p) {
-  if (p < 0.001) return("***")
-  if (p < 0.01)  return("**")
-  if (p < 0.05)  return("*")
-  return("")
+group_labels <- c(
+  "control"  = "Control",
+  "hfid"     = "HFiD",
+  "dss"      = "DSS",
+  "dss_hfid" = "DSS+HFiD"
+)
+
+
+# ---------------------------------------------------------
+# 11. PREPARE ANNOTATION POSITIONS
+# ---------------------------------------------------------
+
+data_range <- diff(range(plot_df$total_intensity))
+
+if (data_range == 0) {
+  data_range <- max(abs(plot_df$total_intensity), 1) * 0.1
 }
 
-# -----------------------------
-# 3. Generate the box plot
-# -----------------------------
-p_box <- ggplot(plot_df, aes(x = group, y = total_intensity, fill = group)) +
-  geom_boxplot(alpha = 0.8, outlier.shape = NA, color = "black") +
-  geom_jitter(width = 0.15, size = 2.5, alpha = 0.8, color = "black") +
-  scale_fill_manual(values = c(
-    "Control"  = "#0072B2", 
-    "HFiD"     = "#E69F00", 
-    "DSS"      = "#CC79A7", 
-    "DSS+HFiD" = "#009E73"
-  ))
+max_y <- max(plot_df$total_intensity, na.rm = TRUE)
 
-# -----------------------------
-# Create significance annotations
-# -----------------------------
-
-all_pvals <- fit2_sum$p.value[1, ]
-
-comparison_names <- list(
-  c("HFiD", "DSS+HFiD"),
-  c("Control", "DSS+HFiD"),
-  c("Control", "DSS"),
-  c("DSS", "DSS+HFiD")
-)
-
-format_pval <- function(p) {
-  if (p < 0.001) "***"
-  else if (p < 0.01) "**"
-  else if (p < 0.05) "*"
-  else ""
-}
-
-sig_idx <- which(all_pvals < 0.05)
-
-sig_pairs <- comparison_names[sig_idx]
-sig_annotations <- sapply(all_pvals[sig_idx], format_pval)
-
-# Add brackets with asterisk-only annotations
-if (length(sig_pairs) > 0) {
-  p_box <- p_box + 
-    geom_signif(
-      comparisons = sig_pairs,
-      annotations = sig_annotations, # Now contains only "***", "**", or "*"
-      step_increase = 0.12,  
-      margin_top = 0.05,
-      textsize = 5,                  # Slightly larger text for visibility
-      vjust = -0.2
+# Assign separate heights to significant brackets
+if (nrow(sig_annotations) > 0) {
+  
+  sig_annotations <- sig_annotations %>%
+    arrange(group1, group2) %>%
+    mutate(
+      y.position = max_y +
+        0.10 * data_range * row_number()
     )
+  
+  bracket_top <- max(sig_annotations$y.position)
+  
+} else {
+  
+  bracket_top <- max_y
+  
 }
 
-p_box <- p_box + 
-  theme_classic(base_size = 13) +
-  theme(
-    legend.position = "none",
-    axis.text.x = element_text(face = "bold", color = "black"),
-    axis.text.y = element_text(color = "black"),
-    plot.title = element_text(face = "bold")
+# Overall Kruskal-Wallis annotation
+kruskal_label <- paste0(
+  "Kruskal-Wallis: \u03C7\u00B2(",
+  kruskal_df,
+  ") = ",
+  round(kruskal_chisq, 2),
+  ", p = ",
+  formatC(kruskal_p, format = "e", digits = 2)
+)
+
+kruskal_y <- bracket_top + 0.18 * data_range
+
+plot_top <- kruskal_y + 0.12 * data_range
+
+# ---------------------------------------------------------
+# 12. GENERATE BOXPLOT
+# ---------------------------------------------------------
+
+p_box <- ggplot(
+  plot_df,
+  aes(
+    x = group,
+    y = total_intensity,
+    fill = group
+  )
+) +
+  
+  # Boxplots
+  geom_boxplot(
+    alpha = 0.8,
+    outlier.shape = NA,
+    color = "black",
+    width = 0.65
   ) +
+   geom_jitter(
+     width = 0.15,
+    size = 2.5,
+    shape = 21,
+    fill = "black",
+    color = "black",
+   alpha = 0.8
+   ) +
+  
+  # Individual sample labels
+  #geom_text(
+  #  aes(label = sample_label),
+   # position = position_jitter(
+   #   width = 0.15,
+   #   height = 0,
+   #   seed = 123
+   # ),
+   # size = 3,
+   # color = "black"
+  #) +
+  
+  # Group colors
+  scale_fill_manual(
+    values = group_colors,
+    labels = group_labels
+  ) +
+  
+  scale_x_discrete(
+    labels = group_labels
+  ) +
+  
+  # Axis labels
   labs(
-    title = "All carb pathways metabolizing proteins",
+    title = "All carb metabolism proteins",
     x = "Experimental Group",
     y = "Protein relative abundance"
+  ) +
+  
+  theme_classic(base_size = 13) +
+  
+  theme(
+    legend.position = "none",
+    axis.text.x = element_text(
+      face = "bold",
+      color = "black"
+    ),
+    axis.text.y = element_text(
+      color = "black"
+    ),
+    axis.title = element_text(
+      color = "black"
+    ),
+    plot.title = element_text(
+      face = "bold"
+    )
   )
+
+
+# ---------------------------------------------------------
+# 13. ADD SIGNIFICANCE BRACKETS
+# ---------------------------------------------------------
+
+if (nrow(sig_annotations) > 0) {
+  
+  p_box <- p_box +
+    ggpubr::stat_pvalue_manual(
+      sig_annotations,
+      label = "p_label",
+      xmin = "group1",
+      xmax = "group2",
+      y.position = "y.position",
+      tip.length = 0.01,
+      bracket.size = 0.4,
+      size = 5,
+      hide.ns = TRUE
+    )
+  
+}
+
+# ---------------------------------------------------------
+# 15. DISPLAY AND SAVE FINAL PLOT
+# ---------------------------------------------------------
 
 print(p_box)
 
+
 ggsave(
-  "all_carb_pathway_proteins_boxplot_sum_imp.png",
+  "all_carb_pathway_proteins_boxplot_sum_new.png",
   p_box,
-  width=5,
-  height=5.5,
-  dpi=600
+  width = 5,
+  height = 6,
+  dpi = 600
 )
+
+ggsave(
+  "all_carb_pathway_proteins_boxplot_sum_new.pdf",
+  p_box,
+  width = 5,
+  height = 6
+)
+
 
 ####################################################################################################################################
 # DSS+HFID VS DSS TAXA COLORED VOLCANO PLOT COMPARISON (ko00471|ko00460|ko00400|ko00410|ko00473|ko00450|ko00290|ko00340|ko00280|ko01230|ko00260|ko00330|ko00380|ko00300|ko00310|ko00250|ko00220|ko00350|ko00430|ko00270|ko00480|ko00360)
@@ -2352,7 +2867,7 @@ saveWorkbook(
 
 
 ####################################################################################################################################
-# VOLCANO PLOTS COMPARING CARB KOs (ko00051|ko00052)
+# VOLCANO PLOTS COMPARING CARB KOs 
 ####################################################################################################################################
 
 ####################################################################################################################################
@@ -2681,9 +3196,31 @@ saveWorkbook(
   overwrite = TRUE
 )
 
-# =========================================================
-# STACKED BAR OF A SELECT PROTEIN BY PRODUCING TAXA
-# =========================================================
+
+# -----------------------------
+# Protein significance summary
+# -----------------------------
+
+# Total proteins included in the analysis
+total_proteins <- nrow(res_kegg)
+
+# Calculate counts and percentages at each threshold
+sig_summary <- tibble(
+  Threshold = c("adj.P.Val < 0.05", "adj.P.Val < 0.01"),
+  Total_proteins = total_proteins,
+  
+  Significant = c(
+    sum(res_kegg$adj.P.Val < 0.05 & abs(res_kegg$logFC) >= 2, na.rm = TRUE),
+    sum(res_kegg$adj.P.Val < 0.01 & abs(res_kegg$logFC) >= 2, na.rm = TRUE)
+  )
+) %>%
+  mutate(
+    Not_significant = Total_proteins - Significant,
+    Percent_significant = (Significant / Total_proteins) * 100,
+    Percent_not_significant = (Not_significant / Total_proteins) * 100
+  )
+
+print(sig_summary)
 
 ############################################################################################################
 #KEGG BASED PROTEOMICS ANALYSIS INTEGRATING PROTEINS, KEGG PATHWAYS, AND TAXA OF ORIGIN
@@ -2698,15 +3235,23 @@ metadata_file <- "metadata.csv"
 # -------------------------------
 # Read metadata
 # -------------------------------
+
+# -------------------------------
+# Read metadata
+# -------------------------------
 meta <- read_csv(metadata_file, show_col_types = FALSE)
 
 meta <- meta %>%
-  mutate(group = recode(group,
-                        "group1" = "dss_hfid",
-                        "group2" = "dss",
-                        "group3" = "control",
-                        "group4" = "hfid"))
-
+  mutate(
+    group = as.character(group),
+    group = dplyr::recode(
+      group,
+      "group1" = "dss_hfid",
+      "group2" = "dss",
+      "group3" = "control",
+      "group4" = "hfid"
+    )
+  )
 
 # Read data
 crosstab <- read.csv("imputed_w_taxa_kegg.csv", header = TRUE, stringsAsFactors = FALSE)
@@ -2727,6 +3272,23 @@ library(openxlsx)
 # -----------------------------
 df_linear <- crosstab %>%
   mutate(across(starts_with("LI"), ~ 2^. - 1))
+
+# ---------------------------------------------------------
+# PROTEIN-LEVEL RELATIVE ABUNDANCE
+# ---------------------------------------------------------
+
+df_protein_rel <- df_linear %>%
+  pivot_longer(
+    cols = starts_with("LI"),
+    names_to = "SampleID",
+    values_to = "Abundance"
+  ) %>%
+  group_by(SampleID) %>%
+  mutate(
+    RelAbundance = Abundance / sum(Abundance, na.rm = TRUE)
+  ) %>%
+  ungroup()
+
 
 # -----------------------------
 # Long format + convert to relative abundance
@@ -2755,9 +3317,13 @@ library(rstatix)
 library(openxlsx)
 library(ggh4x)
 
+#### NEW REVISION BASED -------
+
+
 # ---------------------------------------------------------
-# FUNCTION
+# FUNCTION: PROTEIN RELATIVE ABUNDANCE BY TAXA
 # ---------------------------------------------------------
+
 plot_protein_taxa <- function(
     protein_name,
     df_rel,
@@ -2773,39 +3339,80 @@ plot_protein_taxa <- function(
   # -----------------------------
   # Filter protein
   # -----------------------------
+  
   df_filtered <- df_rel %>%
     filter(grepl(protein_name, Function, ignore.case = TRUE)) %>%
-    left_join(meta, by = c("SampleID" = "sample_id"))
-  
-  # -----------------------------
-  # Taxa-level data
-  # -----------------------------
-  df_group <- df_filtered %>%
-    group_by(group, Taxa) %>%
-    summarise(
-      RelAbundance = sum(RelAbundance, na.rm = TRUE),
-      .groups = "drop"
-    ) %>%
+    left_join(meta, by = c("SampleID" = "sample_id")) %>%
     mutate(
       Taxa = ifelse(is.na(Taxa) | Taxa == "", "unknown", Taxa),
-      Taxa_clean = str_replace_all(Taxa, "\\[|\\]", ""),
-      Taxa_name = ifelse(
-        Taxa_clean != "unknown",
-        paste0("italic('", Taxa_clean, "')"),
-        "'unknown'"
-      )
+      Taxa = str_replace_all(Taxa, "\\[|\\]", "")
     )
   
   # -----------------------------
-  # Sample-level data
+  # Sample-level total abundance
   # -----------------------------
+  
   df_protein <- df_filtered %>%
     group_by(SampleID, group) %>%
     summarise(
       ProteinRelAbundance = sum(RelAbundance, na.rm = TRUE),
       .groups = "drop"
+    )
+  
+  # -----------------------------
+  # Sample-level abundance by taxa
+  # -----------------------------
+  
+  df_sample_taxa <- df_filtered %>%
+    group_by(SampleID, group, Taxa) %>%
+    summarise(
+      RelAbundance = sum(RelAbundance, na.rm = TRUE),
+      .groups = "drop"
+    )
+  
+  # -----------------------------
+  # Complete missing taxa with zero
+  # -----------------------------
+  
+  sample_groups <- df_protein %>%
+    distinct(SampleID, group)
+  
+  taxa_levels <- unique(df_sample_taxa$Taxa)
+  
+  df_sample_taxa <- tidyr::crossing(
+    sample_groups,
+    Taxa = taxa_levels
+  ) %>%
+    left_join(
+      df_sample_taxa,
+      by = c("SampleID", "group", "Taxa")
     ) %>%
-    ungroup()
+    mutate(
+      RelAbundance = replace_na(RelAbundance, 0)
+    )
+  
+  # -----------------------------
+  # Calculate mean abundance by
+  # group and taxa
+  # -----------------------------
+  
+  df_group <- df_sample_taxa %>%
+    group_by(group, Taxa) %>%
+    summarise(
+      MeanRelAbundance = mean(RelAbundance, na.rm = TRUE),
+      .groups = "drop"
+    ) %>%
+    mutate(
+      Taxa_name = ifelse(
+        Taxa != "unknown",
+        paste0("italic('", Taxa, "')"),
+        "'unknown'"
+      )
+    )
+  
+  # -----------------------------
+  # Group levels
+  # -----------------------------
   
   group_levels <- c("control", "hfid", "dss", "dss_hfid")
   
@@ -2813,16 +3420,25 @@ plot_protein_taxa <- function(
   df_protein$group <- factor(df_protein$group, levels = group_levels)
   
   # -----------------------------
-  # Factor levels
+  # Group mean total abundance
   # -----------------------------
-  group_levels <- c("control", "hfid", "dss", "dss_hfid")
   
-  group_labels <- c("Control", "HFiD", "DSS", "DSS+HFiD")
-
+  group_summary <- df_protein %>%
+    group_by(group) %>%
+    summarise(
+      n = n(),
+      mean = mean(ProteinRelAbundance, na.rm = TRUE),
+      median = median(ProteinRelAbundance, na.rm = TRUE),
+      sd = sd(ProteinRelAbundance, na.rm = TRUE),
+      min = min(ProteinRelAbundance, na.rm = TRUE),
+      max = max(ProteinRelAbundance, na.rm = TRUE),
+      .groups = "drop"
+    )
   
   # -----------------------------
-  # Pairwise stats
+  # Pairwise statistics
   # -----------------------------
+  
   stats_posthoc_all <- df_protein %>%
     pairwise_wilcox_test(
       ProteinRelAbundance ~ group,
@@ -2841,55 +3457,51 @@ plot_protein_taxa <- function(
   # -----------------------------
   # Bracket positions
   # -----------------------------
-  # -----------------------------
-  # Bracket positions (FIXED)
-  # -----------------------------
-  y_max_all <- df_group %>%
-    group_by(group) %>%
-    summarise(total = sum(RelAbundance), .groups = "drop") %>%
-    summarise(max_total = max(total)) %>%
-    pull(max_total)
+  
+  y_max_all <- max(group_summary$mean, na.rm = TRUE)
   
   step_increase <- 0.12 * y_max_all
-  start_height  <- 1.15 * y_max_all
+  start_height <- 1.15 * y_max_all
   
   stats_posthoc_plot <- stats_posthoc_plot %>%
     mutate(
       xmin = group1,
       xmax = group2,
-      y.position = start_height + (row_number() * step_increase)
+      y.position = start_height +
+        (row_number() * step_increase)
     )
   
   # -----------------------------
-  # Colors
+  # Taxa colors
   # -----------------------------
-  n_taxa <- length(unique(df_group$Taxa_name))
+  
+  taxa_levels <- unique(df_group$Taxa_name)
   
   palette <- colorRampPalette(c(
     "#4E79A7", "#F28E2B", "#E15759", "#76B7B2",
     "#59A14F", "#EDC948", "#B07AA1", "#FF9DA7"
-  ))(n_taxa)
+  ))(length(taxa_levels))
   
-  names(palette) <- unique(df_group$Taxa_name)
-  
-  taxa_levels <- unique(df_group$Taxa_name)
-  
-  taxa_labels_wrapped <- setNames(
-    stringr::str_wrap(taxa_levels, width = 25),
-    taxa_levels
-  )
+  names(palette) <- taxa_levels
   
   # -----------------------------
   # Plot
   # -----------------------------
-  # -----------------------------
-  # Plot
-  # -----------------------------
+  
   p <- ggplot(
     df_group,
-    aes(x = group, y = RelAbundance, fill = Taxa_name)
+    aes(
+      x = group,
+      y = MeanRelAbundance,
+      fill = Taxa_name
+    )
   ) +
-    geom_col(color = "black") +
+    
+    geom_col(
+      color = "black",
+      width = 0.7
+    ) +
+    
     scale_x_discrete(
       labels = c(
         control = "Control",
@@ -2898,6 +3510,11 @@ plot_protein_taxa <- function(
         dss_hfid = "DSS+HFiD"
       )
     ) +
+    
+    scale_y_continuous(
+      labels = scales::label_percent()
+    ) +
+    
     scale_fill_manual(
       name = "Taxa",
       values = palette,
@@ -2906,66 +3523,52 @@ plot_protein_taxa <- function(
         taxa_levels
       )
     ) +
-    guides(fill = guide_legend(ncol = 1, byrow = TRUE)) +
+    
+    guides(
+      fill = guide_legend(ncol = 1, byrow = TRUE)
+    ) +
+    
     theme_classic(base_size = 12) +
+    
     theme(
       legend.text = element_text(size = 8),
       legend.key.height = unit(0.4, "cm")
     ) +
+    
     stat_pvalue_manual(
       stats_posthoc_plot,
-      inherit.aes = FALSE,
-      mapping = aes(
-        x = group1,
-        xend = group2,
-        y = y.position,
-        label = p.adj.signif
-      ),
+      label = "p.adj.signif",
       tip.length = 0.01
     ) +
+    
     labs(
       title = paste0(protein_name, " (", sex_label, ")"),
       x = "Treatment Group",
-      y = "Relative abundance (%)"
-    ) + 
-    # --> ADD THIS LINE <--
-    ggh4x::force_panelsizes(rows = unit(4, "in"), cols = unit(2.25, "in")) 
+      y = "Mean relative abundance (%)"
+    )
   
   print(p)
   
   # -----------------------------
   # Save plot
   # -----------------------------
+  
   ggsave(
     paste0(output_prefix, "_plot.png"),
     p,
-    width = 7,  # You may need to increase the total width to ensure wide legends aren't clipped
-    height = 5,
+    width = 6,
+    height = 5.5,
     dpi = 600
   )
   
   # -----------------------------
-  # Summary tables
-  # -----------------------------
-  group_summary <- df_protein %>%
-    group_by(group) %>%
-    summarise(
-      n = n(),
-      mean = mean(ProteinRelAbundance, na.rm = TRUE),
-      median = median(ProteinRelAbundance, na.rm = TRUE),
-      sd = sd(ProteinRelAbundance, na.rm = TRUE),
-      min = min(ProteinRelAbundance, na.rm = TRUE),
-      max = max(ProteinRelAbundance, na.rm = TRUE),
-      .groups = "drop"
-    )
-  
-  # -----------------------------
   # Export Excel
   # -----------------------------
+  
   wb <- createWorkbook()
   
-  addWorksheet(wb, "raw_stats_input")
-  writeData(wb, "raw_stats_input", df_protein)
+  addWorksheet(wb, "sample_abundance")
+  writeData(wb, "sample_abundance", df_protein)
   
   addWorksheet(wb, "group_summary")
   writeData(wb, "group_summary", group_summary)
@@ -2976,8 +3579,8 @@ plot_protein_taxa <- function(
   addWorksheet(wb, "pairwise_plot_stats")
   writeData(wb, "pairwise_plot_stats", stats_posthoc_plot)
   
-  addWorksheet(wb, "taxa_plot_input")
-  writeData(wb, "taxa_plot_input", df_group)
+  addWorksheet(wb, "taxa_mean_abundance")
+  writeData(wb, "taxa_mean_abundance", df_group)
   
   saveWorkbook(
     wb,
@@ -2988,7 +3591,12 @@ plot_protein_taxa <- function(
   return(p)
 }
 
-#SPECIFY PROTEINS YOU WANT TO PLOT BY TAXA
+plot_protein_taxa(
+  protein_name = "NADP-specific glutamate dehydrogenase",
+  df_rel = df_protein_rel,
+  meta = meta,
+  sex_label = "males"
+)
 
 proteins <- c(
   "UDP-glucose 4-epimerase GalE",
@@ -3004,14 +3612,22 @@ proteins <- c(
   "UDP-glucose--hexose-1-phosphate uridylyltransferase"
 )
 
-#CALL THE FUNCTION FOR SPECIFIED PROTEINS
-for (prot in proteins) {
+# Run for all proteins: males
+for (protein in proteins) {
+  
   plot_protein_taxa(
-    protein_name = prot,
-    df_rel = df_rel,
-    meta = meta
+    protein_name = protein,
+    df_rel = df_protein_rel,
+    meta = meta,
+    sex_label = "males_NEW",
+    output_prefix = paste0(
+      "males_",
+      gsub("[^A-Za-z0-9]+", "_", protein)
+    )
   )
+  
 }
+
 
 ############################################################################################
 #STACKED KEGG PATHWAY CONTRIBUTION PLOTS (EITHER TAXA OR PROTEIN STACKED)
@@ -3138,21 +3754,10 @@ plot_ko_pathway <- function(
     )
   
   # -----------------------------
-  # Plot data
+  # Protein plot data
   # -----------------------------
+  
   df_protein_group <- df_protein %>%
-    group_by(group, Function) %>%
-    summarise(
-      RelAbundance = sum(RelAbundance, na.rm = TRUE),
-      .groups = "drop"
-    )
-  
-  df_protein_group$group <- factor(
-    df_protein_group$group,
-    levels = group_levels
-  )
-  
-  df_protein_group <- df_protein_group %>%
     mutate(
       Function_clean = Function %>%
         gsub("^MAG:\\s*", "", .) %>%
@@ -3169,11 +3774,21 @@ plot_ko_pathway <- function(
         TRUE ~ Function_clean
       )
     ) %>%
-    group_by(group, Function_clean) %>%
+    group_by(SampleID, group, Function_clean) %>%
     summarise(
       RelAbundance = sum(RelAbundance, na.rm = TRUE),
       .groups = "drop"
+    ) %>%
+    group_by(group, Function_clean) %>%
+    summarise(
+      RelAbundance = mean(RelAbundance, na.rm = TRUE),
+      .groups = "drop"
     )
+  
+  df_protein_group$group <- factor(
+    df_protein_group$group,
+    levels = group_levels
+  )
   
   # -----------------------------
   # Protein colors
@@ -3314,10 +3929,16 @@ plot_ko_pathway <- function(
   # -----------------------------
   # Taxa plot data
   # -----------------------------
+  
   df_taxa_group <- df_taxa %>%
-    group_by(group, Taxa) %>%
+    group_by(SampleID, group, Taxa) %>%
     summarise(
       RelAbundance = sum(RelAbundance, na.rm = TRUE),
+      .groups = "drop"
+    ) %>%
+    group_by(group, Taxa) %>%
+    summarise(
+      RelAbundance = mean(RelAbundance, na.rm = TRUE),
       .groups = "drop"
     )
   
@@ -3550,6 +4171,23 @@ plot_ko_pathway <- function(df_rel, meta, ko_number, pathway_name,
     filter(grepl(ko_number, KEGG_Pathway, ignore.case = TRUE)) %>%
     left_join(meta, by = c("SampleID" = "sample_id"))
   
+  # -----------------------------
+  # DEBUG: CHECK FILTERED DATA
+  # -----------------------------
+  
+  cat("\nKO number:", ko_number, "\n")
+  
+  cat("\nRows after KO filtering:", nrow(df_kos), "\n")
+  
+  cat("\nTreatment groups in filtered data:\n")
+  print(df_kos %>% count(group, .drop = FALSE))
+  
+  cat("\nSamples per treatment group:\n")
+  print(df_kos %>% distinct(SampleID, group) %>% count(group))
+  
+  cat("\nUnique KEGG pathway annotations:\n")
+  print(unique(df_kos$KEGG_Pathway))
+  
   # =========================================================
   # PROTEINS
   # =========================================================
@@ -3558,51 +4196,98 @@ plot_ko_pathway <- function(df_rel, meta, ko_number, pathway_name,
     group_by(SampleID, group, Function) %>%
     summarise(RelAbundance = sum(RelAbundance, na.rm = TRUE), .groups="drop")
   
-  df_protein_group <- df_protein %>%
-    mutate(Function_clean = Function %>%
-             gsub("^MAG:\\s*", "", .) %>%
-             gsub("\\s*n=\\d+.*$", "", .) %>%
-             gsub("\\s*RepID=.*$", "", .) %>%  # Cleaned RepID tag
-             trimws()) %>%
-    mutate(Function_clean = case_when(
-      grepl("status=", Function_clean, ignore.case = TRUE) ~ "unannotated",
-      TRUE ~ Function_clean
-    )) %>%
-    group_by(group, Function_clean) %>%
-    summarise(RelAbundance = sum(RelAbundance, na.rm = TRUE), .groups="drop") %>%
-    mutate(group = factor(group, levels = c("control","hfid","dss","dss_hfid")))
   
-  top_proteins <- get_top_features(df_protein_group, "Function_clean", "RelAbundance", top_n)
+  # -----------------------------
+  # PROTEIN PLOT DATA
+  # -----------------------------
+  
+  df_protein_group <- df_protein %>%
+    mutate(
+      Function_clean = Function %>%
+        gsub("^MAG:\\s*", "", .) %>%
+        gsub("\\s*n=\\d+.*$", "", .) %>%
+        gsub("\\s*RepID=.*$", "", .) %>%
+        trimws()
+    ) %>%
+    mutate(
+      Function_clean = case_when(
+        grepl("status=", Function_clean, ignore.case = TRUE) ~ "unannotated",
+        TRUE ~ Function_clean
+      )
+    ) %>%
+    # First combine proteins sharing an annotation within each mouse
+    group_by(SampleID, group, Function_clean) %>%
+    summarise(
+      RelAbundance = sum(RelAbundance, na.rm = TRUE),
+      .groups = "drop"
+    ) %>%
+    # Then calculate mean abundance across mice
+    group_by(group, Function_clean) %>%
+    summarise(
+      RelAbundance = mean(RelAbundance, na.rm = TRUE),
+      .groups = "drop"
+    ) %>%
+    mutate(
+      group = factor(group, levels = c("control", "hfid", "dss", "dss_hfid"))
+    )
+  
+  # -----------------------------
+  # Identify top 10 proteins
+  # -----------------------------
+  
+  top_proteins <- get_top_features(
+    df_protein_group,
+    "Function_clean",
+    "RelAbundance",
+    top_n
+  )
+  
   protein_levels <- c("Other", top_proteins)
   
-  # Wrap long protein names into multiple lines (e.g., max 30 characters wide)
   protein_labels_wrapped <- setNames(
     stringr::str_wrap(protein_levels, width = 30),
     protein_levels
   )
   
+  # -----------------------------
+  # Combine remaining proteins
+  # -----------------------------
+  
   df_protein_group <- df_protein_group %>%
     mutate(
-      Feature_group = ifelse(Function_clean %in% top_proteins,
-                             Function_clean,
-                             "Other")
+      Feature_group = ifelse(
+        Function_clean %in% top_proteins,
+        Function_clean,
+        "Other"
+      )
     ) %>%
     group_by(group, Feature_group) %>%
-    summarise(RelAbundance = sum(RelAbundance, na.rm = TRUE), .groups = "drop")
+    summarise(
+      RelAbundance = sum(RelAbundance, na.rm = TRUE),
+      .groups = "drop"
+    )
   
-  df_protein_group$Feature_group <- factor(df_protein_group$Feature_group,
-                                           levels = protein_levels)
+  df_protein_group$Feature_group <- factor(
+    df_protein_group$Feature_group,
+    levels = protein_levels
+  )
+  
+  # -----------------------------
+  # Protein colors
+  # -----------------------------
   
   palette_protein <- c(
     Other = "grey80",
     setNames(
-      colorRampPalette(c("#4E79A7","#F28E2B","#E15759","#76B7B2",
-                         "#59A14F","#EDC948","#B07AA1","#FF9DA7"))(
-                           length(top_proteins)
-                         ),
+      colorRampPalette(c(
+        "#4E79A7", "#F28E2B", "#E15759", "#76B7B2",
+        "#59A14F", "#EDC948", "#B07AA1", "#FF9DA7"
+      ))(length(top_proteins)),
       top_proteins
     )
   )
+  
+  
   
   # =========================================================
   # TAXA
@@ -3610,42 +4295,83 @@ plot_ko_pathway <- function(df_rel, meta, ko_number, pathway_name,
   
   df_taxa <- df_kos %>%
     group_by(SampleID, group, Taxa) %>%
-    summarise(RelAbundance = sum(RelAbundance, na.rm = TRUE), .groups="drop")
+    summarise(
+      RelAbundance = sum(RelAbundance, na.rm = TRUE),
+      .groups = "drop"
+    )
+  
+  # -----------------------------
+  # Calculate mean taxa abundance
+  # -----------------------------
   
   df_taxa_group <- df_taxa %>%
     mutate(Taxa = gsub("\\[|\\]", "", Taxa)) %>%
+    group_by(SampleID, group, Taxa) %>%
+    summarise(
+      RelAbundance = sum(RelAbundance, na.rm = TRUE),
+      .groups = "drop"
+    ) %>%
     group_by(group, Taxa) %>%
-    summarise(RelAbundance = sum(RelAbundance, na.rm = TRUE), .groups="drop") %>%
-    mutate(group = factor(group, levels = c("control","hfid","dss","dss_hfid")))
+    summarise(
+      RelAbundance = mean(RelAbundance, na.rm = TRUE),
+      .groups = "drop"
+    ) %>%
+    mutate(
+      group = factor(group, levels = c("control", "hfid", "dss", "dss_hfid"))
+    )
   
-  top_taxa <- get_top_features(df_taxa_group, "Taxa", "RelAbundance", top_n)
+  # -----------------------------
+  # Identify top 10 taxa
+  # -----------------------------
+  
+  top_taxa <- get_top_features(
+    df_taxa_group,
+    "Taxa",
+    "RelAbundance",
+    top_n
+  )
+  
   taxa_levels <- c("Other", top_taxa)
   
-  # ✔ FIX: correct collapse AFTER labeling
+  # -----------------------------
+  # Combine remaining taxa
+  # -----------------------------
+  
   df_taxa_group <- df_taxa_group %>%
     mutate(
-      Feature_group = ifelse(Taxa %in% top_taxa,
-                             Taxa,
-                             "Other")
+      Feature_group = ifelse(
+        Taxa %in% top_taxa,
+        Taxa,
+        "Other"
+      )
     ) %>%
     group_by(group, Feature_group) %>%
-    summarise(RelAbundance = sum(RelAbundance, na.rm = TRUE), .groups = "drop")
+    summarise(
+      RelAbundance = sum(RelAbundance, na.rm = TRUE),
+      .groups = "drop"
+    )
   
-  df_taxa_group$Feature_group <- factor(df_taxa_group$Feature_group,
-                                        levels = taxa_levels)
+  df_taxa_group$Feature_group <- factor(
+    df_taxa_group$Feature_group,
+    levels = taxa_levels
+  )
+  
+  # -----------------------------
+  # Taxa labels and colors
+  # -----------------------------
   
   taxa_labels <- setNames(
     c("Other", paste0("*", top_taxa, "*")),
-    c("Other", top_taxa)
+    taxa_levels
   )
   
   palette_taxa <- c(
     Other = "grey80",
     setNames(
-      colorRampPalette(c("#4E79A7","#F28E2B","#E15759","#76B7B2",
-                         "#59A14F","#EDC948","#B07AA1","#FF9DA7"))(
-                           length(top_taxa)
-                         ),
+      colorRampPalette(c(
+        "#4E79A7", "#F28E2B", "#E15759", "#76B7B2",
+        "#59A14F", "#EDC948", "#B07AA1", "#FF9DA7"
+      ))(length(top_taxa)),
       top_taxa
     )
   )
@@ -3773,8 +4499,8 @@ plot_ko_pathway <- function(df_rel, meta, ko_number, pathway_name,
   }
   
   # SAVE (Slightly increased total ggsave width to give wrapped text extra breathing room)
-  ggsave(paste0(ko_number,"_protein.png"), p_protein, width=8, height=6, dpi=600)
-  ggsave(paste0(ko_number,"_taxa.png"), p_taxa, width=8, height=8, dpi=600)
+  ggsave(paste0(ko_number,"_protein_new.png"), p_protein, width=8, height=6, dpi=600)
+  ggsave(paste0(ko_number,"_taxa_new.png"), p_taxa, width=8, height=8, dpi=600)
   
   return(list(
     protein_plot = p_protein,
@@ -3792,7 +4518,7 @@ result <- plot_ko_pathway(
   ko_number = "ko00051",
   pathway_name = "Fructose metabolism",
   top_n = 10,
-  excel_file = "ko00051_stats_2.xlsx"
+  excel_file = "ko00051_stats_review.xlsx"
 )
 
 result <- plot_ko_pathway(
@@ -3801,5 +4527,219 @@ result <- plot_ko_pathway(
   ko_number = "ko00052",
   pathway_name = "Galactose metabolism",
   top_n = 10,
-  excel_file = "ko00052_stats_2.xlsx"
+  excel_file = "ko00052_stats_review.xlsx"
 )
+
+
+
+
+
+###### NADP-specific GDH boxplot by sample ID ----------
+
+
+
+# ---------------------------------------------------------
+# NADP-specific glutamate dehydrogenase:
+# Total relative abundance by treatment group
+# ---------------------------------------------------------
+
+setwd("/Users/kristinasorokolet/Library/CloudStorage/Box-Box/Wright Lab Operations/Student Folders/Kris/KS_2/Proteomics/GLOBAL/RANDOM_BINS/MALES_CTABS/MS9_1P_75_unclus/KEGG_new/")
+
+# ---------------------------------------------------------
+# LOAD PACKAGES
+# ---------------------------------------------------------
+
+library(tidyverse)
+library(ggplot2)
+
+# ---------------------------------------------------------
+# READ METADATA
+# ---------------------------------------------------------
+
+meta <- read_csv("metadata.csv", show_col_types = FALSE)
+
+meta <- meta %>%
+  mutate(
+    group = recode(
+      group,
+      "group1" = "dss_hfid",
+      "group2" = "dss",
+      "group3" = "control",
+      "group4" = "hfid"
+    )
+  )
+
+# ---------------------------------------------------------
+# READ PROTEOMICS DATA
+# ---------------------------------------------------------
+
+crosstab <- read.csv(
+  "imputed_w_taxa_kegg.csv",
+  header = TRUE,
+  stringsAsFactors = FALSE
+)
+
+# ---------------------------------------------------------
+# STEP 1: CONVERT LOG2 INTENSITIES TO LINEAR
+# ---------------------------------------------------------
+
+df_linear <- crosstab %>%
+  mutate(
+    across(starts_with("LI"), ~ 2^. - 1)
+  )
+
+# ---------------------------------------------------------
+# STEP 2: CONVERT TO LONG FORMAT
+# ---------------------------------------------------------
+
+df_long <- df_linear %>%
+  pivot_longer(
+    cols = starts_with("LI"),
+    names_to = "SampleID",
+    values_to = "Abundance"
+  )
+
+# ---------------------------------------------------------
+# STEP 3: CALCULATE RELATIVE ABUNDANCE
+# ---------------------------------------------------------
+
+df_rel <- df_long %>%
+  group_by(SampleID) %>%
+  mutate(
+    RelAbundance = Abundance / sum(Abundance, na.rm = TRUE)
+  ) %>%
+  ungroup()
+
+# ---------------------------------------------------------
+# STEP 4: FILTER NADP-SPECIFIC GLUTAMATE DEHYDROGENASE
+# ---------------------------------------------------------
+
+nad_df <- df_rel %>%
+  filter(
+    grepl("NADP", Function, ignore.case = TRUE) &
+      grepl("glutamate dehydrogenase", Function, ignore.case = TRUE)
+  ) %>%
+  left_join(
+    meta,
+    by = c("SampleID" = "sample_id")
+  )
+
+# ---------------------------------------------------------
+# STEP 5: SUM RELATIVE ABUNDANCE PER SAMPLE
+# ---------------------------------------------------------
+
+nad_sample <- nad_df %>%
+  group_by(SampleID, group) %>%
+  summarise(
+    TotalRelAbundance = sum(RelAbundance, na.rm = TRUE) * 100,
+    .groups = "drop"
+  ) %>%
+  mutate(
+    sample_label = as.character(SampleID),
+    sample_label = sub("^KS", "", sample_label),
+    sample_label = sub("^LI", "", sample_label),
+    
+    group = factor(
+      group,
+      levels = c("control", "hfid", "dss", "dss_hfid")
+    )
+  )
+
+# ---------------------------------------------------------
+# STEP 6: GROUP COLORS
+# ---------------------------------------------------------
+
+group_colors <- c(
+  "control"  = "#0072B2",
+  "hfid"     = "#E69F00",
+  "dss"      = "#CC79A7",
+  "dss_hfid" = "#009E73"
+)
+
+# ---------------------------------------------------------
+# STEP 7: BOXPLOT
+# ---------------------------------------------------------
+
+p_nad <- ggplot(
+  nad_sample,
+  aes(
+    x = group,
+    y = TotalRelAbundance,
+    fill = group
+  )
+) +
+  
+  geom_boxplot(
+    width = 0.6,
+    outlier.shape = NA,
+    alpha = 0.85,
+    color = "black",
+    linewidth = 0.4
+  ) +
+  
+  geom_text(
+    aes(label = sample_label),
+    position = position_jitter(
+      width = 0.12,
+      height = 0,
+      seed = 123
+    ),
+    size = 3,
+    color = "black"
+  ) +
+  
+  scale_fill_manual(values = group_colors) +
+  scale_color_manual(values = group_colors) +
+  
+  scale_x_discrete(
+    labels = c(
+      "control" = "Control",
+      "hfid" = "HFiD",
+      "dss" = "DSS",
+      "dss_hfid" = "DSS+HFiD"
+    )
+  ) +
+  
+  labs(
+    title = "NADP-specific glutamate dehydrogenase",
+    x = "Treatment Group",
+    y = "Total relative abundance (%)"
+  ) +
+  
+  theme_classic(base_size = 12) +
+  
+  theme(
+    legend.position = "none",
+    plot.title = element_text(
+      face = "bold",
+      size = 12,
+      hjust = 0.5
+    ),
+    axis.title = element_text(size = 11),
+    axis.text = element_text(size = 10, color = "black"),
+    axis.text.x = element_text(face = "bold"),
+    axis.line = element_line(color = "black", linewidth = 0.4),
+    axis.ticks = element_line(color = "black", linewidth = 0.4)
+  )
+
+print(p_nad)
+
+# ---------------------------------------------------------
+# STEP 8: SAVE PLOTS
+# ---------------------------------------------------------
+
+ggsave(
+  "NAD_Glutamate_Dehydrogenase_Boxplot.png",
+  p_nad,
+  width = 4,
+  height = 4,
+  dpi = 600
+)
+
+ggsave(
+  "NAD_Glutamate_Dehydrogenase_Boxplot.pdf",
+  p_nad,
+  width = 5,
+  height = 5.5
+)
+
