@@ -10,6 +10,7 @@ library(writexl)
 ########################################################################################################################
 #OUTLIER TEST on raw data
 ########################################################################################################################
+
 #set working directory
 setwd("/Users/kristinasorokolet/Library/CloudStorage/Box-Box/Wright Lab Operations/Student Folders/Kris/KS_2/Proteomics/GLOBAL/RANDOM_BINS/FEMALES_CTABS/MS9_1p_75_unclus")
 
@@ -1000,4 +1001,416 @@ write.xlsx(
   imp_df_df_id,
   xlsx_file,
   rowNames = FALSE
+)
+
+##############################################################################################
+#PCaA plot - after imputation
+##############################################################################################
+library(dplyr)
+library(tibble)
+library(vegan)
+library(ggplot2)
+library(openxlsx)
+library(tidyverse)
+library(vegan)
+library(ape)
+library(openxlsx)
+
+# ---------------------------
+# Prepare protein abundance matrix
+# ---------------------------
+
+sample_cols <- colnames(imp_df_df_id)[
+  grepl("^LI", colnames(imp_df_df_id))
+]
+
+mat <- imp_df_df_id %>%
+  select(all_of(sample_cols), Protein) %>%
+  column_to_rownames(var = "Protein") %>%
+  as.matrix()
+
+storage.mode(mat) <- "numeric"
+
+# Check missing values
+if (anyNA(mat)) {
+  stop("Missing values detected. Resolve missing values before calculating distances.")
+}
+
+# Samples as rows, proteins as columns
+pcoa_data <- t(mat)
+
+# Remove proteins with zero variance
+pcoa_data <- pcoa_data[
+  ,
+  apply(pcoa_data, 2, var) > 0,
+  drop = FALSE
+]
+
+
+# ---------------------------
+# Euclidean distance matrix
+# ---------------------------
+
+dist_mat <- dist(
+  pcoa_data,
+  method = "euclidean"
+)
+
+# ---------------------------
+# PCoA
+# ---------------------------
+
+pcoa_res <- ape::pcoa(dist_mat)
+
+# Extract coordinates
+pcoa_df <- as.data.frame(
+  pcoa_res$vectors[, 1:2]
+)
+
+colnames(pcoa_df) <- c("PCo1", "PCo2")
+
+pcoa_df$sample_id <- rownames(pcoa_df)
+
+# Variance explained
+eig <- pcoa_res$values$Eigenvalues
+
+var_PCo1 <- round(
+  100 * eig[1] / sum(eig[eig > 0]),
+  1
+)
+
+var_PCo2 <- round(
+  100 * eig[2] / sum(eig[eig > 0]),
+  1
+)
+
+
+meta_model <- meta %>%
+  select(sample_id, group) %>%
+  filter(!is.na(group)) %>%
+  mutate(group = tolower(group))
+
+meta_model <- meta_model[
+  match(labels(dist_mat), meta_model$sample_id),
+  ,
+  drop = FALSE
+]
+
+stopifnot(
+  identical(meta_model$sample_id, labels(dist_mat))
+)
+
+meta_model$group <- factor(
+  meta_model$group,
+  levels = c("control", "hfid", "dss", "dss_hfid")
+)
+
+# Join metadata to PCoA coordinates
+# ---------------------------
+
+pcoa_df <- pcoa_df %>%
+  left_join(
+    meta_model %>%
+      mutate(group = as.character(group)) %>%
+      select(sample_id, group),
+    by = "sample_id"
+  ) %>%
+  mutate(
+    group_plot = factor(
+      group,
+      levels = c("control", "hfid", "dss", "dss_hfid"),
+      labels = c("Control", "HFiD", "DSS", "DSS+HFiD")
+    )
+  )
+
+# Check treatment assignments
+print(table(pcoa_df$group_plot, useNA = "ifany"))
+
+
+adonis_res <- vegan::adonis2(
+  dist_mat ~ group,
+  data = meta_model,
+  permutations = 999
+)
+
+print(adonis_res)
+
+# ---------------------------
+# PERMDISP: Test homogeneity of multivariate dispersion
+# ---------------------------
+
+# Calculate distance to group centroid
+dispersion_model <- vegan::betadisper(
+  dist_mat,
+  group = meta_model$group,
+  type = "median"
+)
+
+# Permutation test for differences in dispersion
+dispersion_test <- vegan::permutest(
+  dispersion_model,
+  permutations = 999
+)
+
+# Print results
+print(dispersion_test)
+
+# ANOVA-based dispersion test
+print(anova(dispersion_model))
+
+pairwise_permanova <- function(
+    dist_matrix,
+    metadata,
+    comparisons,
+    permutations = 999
+) {
+  
+  dist_matrix <- as.matrix(dist_matrix)
+  
+  results <- lapply(comparisons, function(comp) {
+    
+    keep <- metadata$sample_id[
+      metadata$group %in% comp
+    ]
+    
+    pair_meta <- metadata %>%
+      filter(sample_id %in% keep) %>%
+      mutate(group = droplevels(factor(group)))
+    
+    pair_dist <- as.dist(
+      dist_matrix[keep, keep, drop = FALSE]
+    )
+    
+    res <- vegan::adonis2(
+      pair_dist ~ group,
+      data = pair_meta,
+      permutations = permutations
+    )
+    
+    data.frame(
+      Comparison = paste(comp, collapse = " vs "),
+      R2 = res$R2[1],
+      p_value = res$`Pr(>F)`[1]
+    )
+  })
+  
+  results <- bind_rows(results)
+  
+  results$p_adjusted <- p.adjust(
+    results$p_value,
+    method = "BH"
+  )
+  
+  results
+}
+
+comparisons <- list(
+  c("control", "hfid"),
+  c("control", "dss"),
+  c("control", "dss_hfid"),
+  c("hfid", "dss"),
+  c("hfid", "dss_hfid"),
+  c("dss", "dss_hfid")
+)
+
+pairwise_results <- pairwise_permanova(
+  dist_mat,
+  meta_model,
+  comparisons,
+  permutations = 999
+)
+
+# ---------------------------
+# Format PERMANOVA annotations
+# ---------------------------
+
+format_p <- function(p) {
+  if (p < 0.001) {
+    return("< 0.001")
+  } else {
+    return(paste0("= ", formatC(p, format = "f", digits = 3)))
+  }
+}
+
+# Overall PERMANOVA
+overall_text <- paste0(
+  "Overall PERMANOVA: R² = ",
+  round(adonis_res$R2[1], 3),
+  ", p ",
+  format_p(adonis_res$`Pr(>F)`[1])
+)
+
+# Pairwise comparisons
+# ---------------------------
+# Pairwise plot annotations
+# ---------------------------
+
+pairwise_text <- pairwise_results %>%
+  filter(
+    Comparison %in% c(
+      "dss vs dss_hfid",
+      "hfid vs dss_hfid"
+    )
+  ) %>%
+  mutate(
+    Comparison = recode(
+      Comparison,
+      "dss vs dss_hfid" = "DSS+HFiD vs DSS",
+      "hfid vs dss_hfid" = "DSS+HFiD vs HFiD"
+    ),
+    annotation = paste0(
+      Comparison,
+      ": R² = ",
+      round(R2, 3),
+      ", adjusted p ",
+      sapply(p_adjusted, format_p)
+    )
+  ) %>%
+  pull(annotation)
+
+stats_caption <- paste(
+  c(overall_text, pairwise_text),
+  collapse = "\n"
+)
+
+print(stats_caption)
+
+
+# Combine annotations
+stats_caption <- paste(
+  c(overall_text, pairwise_text),
+  collapse = "\n"
+)
+print(stats_caption)
+
+# ---------------------------
+# Treatment colors
+# ---------------------------
+
+group_colors <- c(
+  "Control"  = "#0072B2",
+  "HFiD"     = "#E69F00",
+  "DSS"      = "#CC79A7",
+  "DSS+HFiD" = "#009E73"
+)
+
+pcoa_df <- pcoa_df %>%
+  mutate(
+    group = factor(
+      group,
+      levels = c("control", "hfid", "dss", "dss_hfid"),
+      labels = c("Control", "HFiD", "DSS", "DSS+HFiD")
+    )
+  )
+
+# ---------------------------
+# PCoA plot
+# ---------------------------
+
+p_pcoa <- ggplot(
+  pcoa_df,
+  aes(x = PCo1, y = PCo2)
+) +
+  
+  stat_ellipse(
+    aes(color = group_plot, group = group_plot),
+    level = 0.95,
+    linetype = 2,
+    linewidth = 0.7
+  ) +
+  
+  geom_point(
+    aes(fill = group_plot),
+    size = 6,
+    shape = 21,
+    color = "black",
+    stroke = 0.5
+  ) +
+  
+  geom_text(
+    aes(label = sub("^LI", "", sample_id)),
+    size = 2.8,
+    color = "black",
+    fontface = "bold"
+  ) +
+  
+  scale_fill_manual(
+    values = group_colors,
+    breaks = names(group_colors),
+    drop = FALSE
+  ) +
+  
+  scale_color_manual(
+    values = group_colors,
+    breaks = names(group_colors),
+    guide = "none",
+    drop = FALSE
+  ) +
+  
+  theme_classic(base_size = 12) +
+  
+  labs(
+    title = "PCoA of the metaproteome (females)",
+    subtitle = stats_caption,
+    x = paste0("PCo1 (", var_PCo1, "%)"),
+    y = paste0("PCo2 (", var_PCo2, "%)"),
+    fill = "Treatment"
+  ) +
+  
+  theme(
+    plot.title = element_text(
+      face = "bold",
+      size = 14,
+      hjust = 0.5
+    ),
+    plot.subtitle = element_text(
+      size = 9,
+      hjust = 0,
+      lineheight = 1.4,
+      color = "black"
+    ),
+    axis.title = element_text(
+      face = "bold",
+      size = 12
+    ),
+    axis.text = element_text(
+      size = 10,
+      color = "black"
+    ),
+    legend.position = "right",
+    plot.margin = margin(10, 10, 10, 10)
+  )
+
+print(p_pcoa)
+
+ggsave(
+  "PCoA_Metaproteomics_PERM_females_ID.pdf",
+  p_pcoa,
+  width = 8,
+  height = 7
+)
+
+ggsave(
+  "PCoA_Metaproteomics_PERM_females_ID.png",
+  p_pcoa,
+  width = 8,
+  height = 7,
+  dpi = 600
+)
+
+write.xlsx(
+  list(
+    Overall_PERMANOVA = as.data.frame(adonis_res),
+    Pairwise_PERMANOVA = pairwise_results,
+    
+    Dispersion_test = as.data.frame(dispersion_test$tab),
+    
+    Dispersion_distances = data.frame(
+      SampleID = names(dispersion_model$distances),
+      Group = dispersion_model$group,
+      Distance_to_centroid = dispersion_model$distances
+    )
+  ),
+  "PCoA_PERMANOVA_statistics.xlsx",
+  overwrite = TRUE
 )
