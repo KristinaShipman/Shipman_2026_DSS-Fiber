@@ -728,6 +728,137 @@ ps_F_rar <- rarefy_even_depth(
 #check if rarefication worked 
 colSums(otu_table(ps_F_rar))
 
+###export for random forest ---------
+
+#convert to rel. abundance
+
+ps_F_rel <- transform_sample_counts(
+  ps_F_rar,
+  function(x) x / sum(x)
+)
+
+ps_M_rel <- transform_sample_counts(
+  ps_M_rar,
+  function(x) x / sum(x)
+)
+
+# collapse to genus level
+
+ps_F_genus <- tax_glom(
+  ps_F_rel,
+  taxrank = "Genus"
+)
+
+ps_M_genus <- tax_glom(
+  ps_M_rel,
+  taxrank = "Genus"
+)
+
+ps_F_species <- tax_glom(
+  ps_F_rel,
+  taxrank = "Species"
+)
+
+ps_M_species <- tax_glom(
+  ps_M_rel,
+  taxrank = "Species"
+)
+
+ps_F_family <- tax_glom(
+  ps_F_rel,
+  taxrank = "Family"
+)
+
+ps_M_family <- tax_glom(
+  ps_M_rel,
+  taxrank = "Family"
+)
+
+## export
+
+library(phyloseq)
+library(openxlsx)
+
+#############################################
+# Function to export phyloseq abundance table
+#############################################
+
+export_tax_table <- function(ps_object, tax_level, output_file) {
+  
+  # Extract abundance table
+  abundance_table <- as.data.frame(otu_table(ps_object))
+  
+  # Make samples rows
+  if (taxa_are_rows(ps_object)) {
+    abundance_table <- t(abundance_table)
+  }
+  
+  abundance_table <- as.data.frame(abundance_table)
+  
+  # Get taxonomy table
+  tax <- as.data.frame(tax_table(ps_object))
+  
+  # Replace taxon IDs with taxonomy names
+  colnames(abundance_table) <- tax[colnames(abundance_table), tax_level]
+  
+  # Replace missing taxonomy names
+  colnames(abundance_table)[is.na(colnames(abundance_table)) |
+                              colnames(abundance_table) == ""] <- "Unknown"
+  
+  # Rename samples KS -> LI
+  rownames(abundance_table) <- sub("^KS", "LI", rownames(abundance_table))
+  
+  # Add Sample_ID column
+  abundance_table$Sample_ID <- rownames(abundance_table)
+  
+  # Move Sample_ID to first column
+  abundance_table <- abundance_table[, c(
+    "Sample_ID",
+    setdiff(names(abundance_table), "Sample_ID")
+  )]
+  
+  # Export
+  write.xlsx(
+    abundance_table,
+    file = output_file,
+    rowNames = FALSE
+  )
+  
+  return(abundance_table)
+}
+
+
+#############################################
+# Generate export tables
+#############################################
+
+# Male family
+M_family_table <- export_tax_table(
+  ps_M_family,
+  tax_level = "Family",
+  output_file = "Male_family_abundance_reads.xlsx"
+)
+
+# Female family
+F_family_table <- export_tax_table(
+  ps_F_family,
+  tax_level = "Family",
+  output_file = "Female_family_abundance_reads.xlsx"
+)
+
+# Male species
+M_species_table <- export_tax_table(
+  ps_M_species,
+  tax_level = "Species",
+  output_file = "Male_species_abundance_reads.xlsx"
+)
+
+# Female species
+F_species_table <- export_tax_table(
+  ps_F_species,
+  tax_level = "Species",
+  output_file = "Female_species_abundance_reads.xlsx"
+)
 
 ########################################################################################################################
 ########################################################################################################################
@@ -995,8 +1126,14 @@ plot_family_with_other_hybrid <- function(df, sex_label, top_family, output_file
     scale_fill_manual(values = fam_colors) +
     theme_bw() +
     theme(
-      axis.text.x = element_blank(),
-      axis.ticks.x = element_blank(),
+      axis.text.x = element_text(
+        angle = 90,
+        hjust = 1,
+        vjust = 0.5,
+        size = 7,
+        color = "black"
+      ),
+      axis.ticks.x = element_line(color = "black"),
       strip.background = element_rect(fill = "lightgray"),
       strip.text = element_text(face = "bold", size = 12),
       plot.title = element_text(hjust = 0.5, face = "bold"),
@@ -1015,12 +1152,12 @@ plot_family_with_other_hybrid <- function(df, sex_label, top_family, output_file
 # -----------------------------
 # Step 3: Plot females
 # -----------------------------
-p_female <- plot_family_with_other_hybrid(df_F, "F", top_family_F, "family_females.png")
+p_female <- plot_family_with_other_hybrid(df_F, "F", top_family_F, "family_females_IDs.png")
 
 # -----------------------------
 # Step 4: Plot males
 # -----------------------------
-p_male <- plot_family_with_other_hybrid(df_M, "M", top_family_M, "family_males.png")
+p_male <- plot_family_with_other_hybrid(df_M, "M", top_family_M, "family_males_IDs.png")
 
 # Display
 print(p_female)
@@ -1154,6 +1291,11 @@ plot_species_with_other_hybrid <- function(
       ungroup()
   }
   
+  df_sex <- df_sex %>%
+    mutate(
+      Sample_label = sub("^(KS|LI)", "", as.character(Sample))
+    )
+  
   # Aggregate
   df_sex_agg <- df_sex %>%
     group_by(
@@ -1261,13 +1403,22 @@ plot_species_with_other_hybrid <- function(
       scales = "free_x"
     ) +
     
+    scale_x_discrete(
+      labels = function(x) sub("^(KS|LI)", "", x)
+    ) +
+    
     scale_fill_manual(values = sp_colors) +
     
     theme_bw() +
     
     theme(
-      axis.text.x = element_blank(),
-      axis.ticks.x = element_blank(),
+      axis.text.x = element_text(
+        angle = 45,
+        hjust = 1,
+        vjust = 1,
+        size = 14
+      ),
+      axis.ticks.x = element_line(),
       
       strip.background = element_rect(fill = "lightgray"),
       
@@ -1279,7 +1430,7 @@ plot_species_with_other_hybrid <- function(
       plot.title = element_text(
         hjust = 0.5,
         face = "bold",
-        size = 15   # <-- increase title size here
+        size = 15
       ),
       
       legend.position = "right",
@@ -1290,7 +1441,7 @@ plot_species_with_other_hybrid <- function(
       ),
       
       legend.title = element_text(
-        size = 15,     # <-- "Species" label size
+        size = 15,
         face = "bold"
       )
     ) +
@@ -1333,7 +1484,7 @@ p_female <- plot_species_with_other_hybrid(
   df_F,
   "F",
   top_species_F,
-  "species_females.png",
+  "species_females_ID.png",
   relative = TRUE
 )
 
@@ -1344,7 +1495,7 @@ p_male <- plot_species_with_other_hybrid(
   df_M,
   "M",
   top_species_M,
-  "species_males.png",
+  "species_males_ID.png",
   relative = TRUE
 )
 
@@ -1434,6 +1585,7 @@ library(tidyr)
 library(ggplot2)
 library(ggpubr)
 library(openxlsx)
+library(ggrepel)
 
 # --- Function to calculate alpha diversity ---
 calculate_alpha <- function(ps) {
@@ -1471,44 +1623,116 @@ calculate_alpha <- function(ps) {
   return(df_long)
 }
 
-# --- Plotting function (Cell style) ---
+# --- Plotting function ---
+
+# --- Plotting function (Cell style, BH correction across all comparisons) ---
 plot_alpha_box_signif_cell <- function(alpha_long, sex_label, output_excel = NULL) {
   
   df <- alpha_long %>% filter(Sex == sex_label)
   
-  comparisons <- list(
+  # All possible pairwise comparisons (6 total)
+  all_comparisons <- combn(
+    levels(df$Treatment),
+    2,
+    simplify = FALSE
+  )
+  
+  # Comparisons to display on plots
+  plot_comparisons <- list(
     c("Control", "DSS"),
     c("Control", "DSS+HFiD"),
     c("HFiD", "DSS+HFiD"),
     c("DSS", "DSS+HFiD")
   )
   
-  # Calculate significance per metric
+  # -----------------------------
+  # Calculate all pairwise tests
+  # -----------------------------
   sig_df <- do.call(rbind, lapply(levels(df$Metric), function(metric) {
+    
     df_metric <- df %>% filter(Metric == metric)
-    res <- lapply(comparisons, function(comp) {
+    
+    res <- lapply(all_comparisons, function(comp) {
+      
       val1 <- df_metric$Value[df_metric$Treatment == comp[1]]
       val2 <- df_metric$Value[df_metric$Treatment == comp[2]]
-      p <- if(length(val1) > 0 & length(val2) > 0) wilcox.test(val1, val2, exact = FALSE)$p.value else NA
-      sig <- ifelse(p < 0.001, "***", ifelse(p < 0.01, "**", ifelse(p < 0.05, "*", NA)))
-      data.frame(Metric = metric, Comparison = paste(comp, collapse = " vs "), p_value = p, label = sig)
+      
+      # Calculate group means
+      mean1 <- if(length(val1) > 0) mean(val1, na.rm = TRUE) else NA_real_
+      mean2 <- if(length(val2) > 0) mean(val2, na.rm = TRUE) else NA_real_
+      
+      # Wilcoxon rank-sum test
+      p <- if(length(val1) > 0 & length(val2) > 0) {
+        wilcox.test(val1, val2, exact = FALSE)$p.value
+      } else {
+        NA_real_
+      }
+      
+      data.frame(
+        Metric = metric,
+        Comparison = paste(comp, collapse = " vs "),
+        Test = "Wilcoxon rank-sum",
+        Mean_1 = mean1,
+        Mean_2 = mean2,
+        p_value = p
+      )
     })
+    
     do.call(rbind, res)
+    
   }))
   
-  # Keep only significant comparisons
-  sig_df_plot <- sig_df %>% filter(!is.na(label))
+  # -----------------------------
+  # BH correction across all 6 comparisons per metric
+  # -----------------------------
+  sig_df <- sig_df %>%
+    group_by(Metric) %>%
+    mutate(
+      adj.p.val = p.adjust(p_value, method = "BH"),
+      Significance = case_when(
+        adj.p.val < 0.001 ~ "***",
+        adj.p.val < 0.01  ~ "**",
+        adj.p.val < 0.05  ~ "*",
+        TRUE ~ "ns"
+      )
+    ) %>%
+    ungroup()
+  
+  # -----------------------------
+  # Select only specified comparisons for plotting
+  # -----------------------------
+  plot_comparison_names <- vapply(
+    plot_comparisons,
+    paste,
+    collapse = " vs ",
+    FUN.VALUE = character(1)
+  )
+  
+  sig_df_plot <- sig_df %>%
+    filter(
+      Comparison %in% plot_comparison_names,
+      Significance != "ns"
+    )
+  
+  # Calculate annotation positions
   if(nrow(sig_df_plot) > 0){
+    
     sig_df_plot <- sig_df_plot %>%
       group_by(Metric) %>%
-      mutate(order = row_number(),
-             y = max(df$Value[df$Metric == Metric], na.rm = TRUE) * 1 +
-               order * 0.03 * max(df$Value[df$Metric == Metric], na.rm = TRUE)) %>%
+      mutate(
+        order = row_number(),
+        y = max(df$Value[df$Metric == first(Metric)], na.rm = TRUE) +
+          order * 0.06 * diff(range(
+            df$Value[df$Metric == first(Metric)],
+            na.rm = TRUE
+          ))
+      ) %>%
       ungroup()
   }
   
-  # Cell-style muted palette
-  # Slightly muted / dimmed Cell-style palette
+  # -----------------------------
+  # Cell-style palette
+  # -----------------------------
   cell_palette <- c(
     "Control"   = "#2C7FB8",
     "HFiD"      = "#D9A441",
@@ -1516,121 +1740,110 @@ plot_alpha_box_signif_cell <- function(alpha_long, sex_label, output_excel = NUL
     "DSS+HFiD"  = "#2FA187"
   )
   
+  # -----------------------------
+  # Plot
+  # -----------------------------
   p <- ggplot(df, aes(x = Treatment, y = Value, fill = Treatment)) +
-    geom_boxplot(width=0.6, outlier.shape = NA, color="black", alpha=0.85, linewidth=0.4) +
-    geom_jitter(width=0.15, size=1.5, alpha=0.6, color="black") +
-    facet_wrap(~Metric, scales="free_y") +
+    geom_boxplot(
+      width = 0.6,
+      outlier.shape = NA,
+      color = "black",
+      alpha = 0.85,
+      linewidth = 0.4
+    ) +
+    geom_jitter(
+      width = 0.12,
+      height = 0,
+      size = 2,
+      shape = 21,
+      fill = "black",
+      color = "black",
+      alpha = 0.85
+    ) +
+    facet_wrap(~Metric, scales = "free_y") +
     scale_fill_manual(values = cell_palette) +
     theme_classic(base_size = 12) +
     labs(
       x = NULL,
       y = "Alpha Diversity",
-      title = paste("Alpha Diversity -", ifelse(sex_label=="F","Females","Males"))
+      title = paste(
+        "Alpha Diversity -",
+        ifelse(sex_label == "F", "Females", "Males")
+      )
     ) +
     theme(
       legend.position = "none",
-      strip.text = element_text(size=14, face="bold"),
-      axis.title.y = element_text(size=12, face="bold"),
-      axis.text = element_text(size=10, color="black"),
-      plot.title = element_text(size=14, face="bold", hjust=0.5)
-    ) +
-    geom_segment(data = sig_df_plot, 
-                 aes(x = match(sub(" vs .*", "", Comparison), levels(df$Treatment)),
-                     xend = match(sub(".* vs ", "", Comparison), levels(df$Treatment)),
-                     y = y, yend = y),
-                 inherit.aes = FALSE, linewidth=0.6) +
-    geom_text(data = sig_df_plot,
-              aes(x = (match(sub(" vs .*", "", Comparison), levels(df$Treatment)) +
-                         match(sub(".* vs ", "", Comparison), levels(df$Treatment)))/2,
-                  y = y,
-                  label = label),
-              inherit.aes = FALSE,
-              vjust=-0.5,
-              size=4)
+      strip.text = element_text(size = 14, face = "bold"),
+      axis.title.y = element_text(size = 12, face = "bold"),
+      axis.text = element_text(size = 10, color = "black"),
+      plot.title = element_text(size = 14, face = "bold", hjust = 0.5)
+    )
   
-  return(list(plot = p, pvalues = sig_df))
+  # Add significance annotations only for selected comparisons
+  if(nrow(sig_df_plot) > 0){
+    
+    p <- p +
+      geom_segment(
+        data = sig_df_plot,
+        aes(
+          x = match(sub(" vs .*", "", Comparison), levels(df$Treatment)),
+          xend = match(sub(".* vs ", "", Comparison), levels(df$Treatment)),
+          y = y,
+          yend = y
+        ),
+        inherit.aes = FALSE,
+        linewidth = 0.6
+      ) +
+      geom_text(
+        data = sig_df_plot,
+        aes(
+          x = (
+            match(sub(" vs .*", "", Comparison), levels(df$Treatment)) +
+              match(sub(".* vs ", "", Comparison), levels(df$Treatment))
+          ) / 2,
+          y = y,
+          label = Significance
+        ),
+        inherit.aes = FALSE,
+        vjust = -0.5,
+        size = 4
+      )
+  }
+  
+  # Return plot and ALL statistical results
+  return(list(
+    plot = p,
+    pvalues = sig_df
+  ))
 }
 
-# --- Example usage ---
+# Calculate alpha diversity
 alpha_F <- calculate_alpha(ps_F_rar)
 alpha_M <- calculate_alpha(ps_M_rar)
 
+# Generate plots and statistics
 res_F <- plot_alpha_box_signif_cell(alpha_F, "F")
 res_M <- plot_alpha_box_signif_cell(alpha_M, "M")
 
-# --- Save high-quality plots ---
-ggsave("alpha_females_cell.png", res_F$plot, width=10, height=6, dpi=600)
-ggsave("alpha_males_cell.png", res_M$plot, width=10, height=6, dpi=600)
+# Save plots
+ggsave("alpha_females_cell_w_BH.png", res_F$plot,
+       width = 10, height = 6, dpi = 600)
 
-save_alpha_outputs <- function(alpha_long, sex_label, prefix){
-  
-  # wide table
-  wide <- alpha_long %>%
-    pivot_wider(names_from = Metric, values_from = Value)
-  
-  write.xlsx(wide, paste0(prefix, "_alpha_values.xlsx"), rowNames = FALSE)
-  
-  # stats (recompute same way as in plotting function)
-  comparisons <- list(
-    c("Control", "DSS"),
-    c("Control", "DSS+HFiD"),
-    c("HFiD", "DSS+HFiD"),
-    c("DSS", "DSS+HFiD")
-  )
-  
-  df <- alpha_long %>% filter(Sex == sex_label)
-  
-  stats <- do.call(rbind, lapply(levels(df$Metric), function(metric) {
-    
-    df_metric <- df %>% filter(Metric == metric)
-    
-    do.call(rbind, lapply(comparisons, function(comp) {
-      
-      g1 <- df_metric$Value[df_metric$Treatment == comp[1]]
-      g2 <- df_metric$Value[df_metric$Treatment == comp[2]]
-      
-      # skip incomplete comparisons
-      if(length(g1) < 2 | length(g2) < 2){
-        return(data.frame(
-          Metric = metric,
-          Group1 = comp[1],
-          Group2 = comp[2],
-          Test = "Wilcoxon rank-sum",
-          n1 = length(g1),
-          n2 = length(g2),
-          median1 = median(g1, na.rm = TRUE),
-          median2 = median(g2, na.rm = TRUE),
-          W = NA,
-          p_value = NA
-        ))
-      }
-      
-      test <- wilcox.test(g1, g2, exact = FALSE)
-      
-      data.frame(
-        Metric = metric,
-        Group1 = comp[1],
-        Group2 = comp[2],
-        Test = "Wilcoxon rank-sum",
-        n1 = length(g1),
-        n2 = length(g2),
-        median1 = median(g1, na.rm = TRUE),
-        median2 = median(g2, na.rm = TRUE),
-        W = unname(test$statistic),
-        p_value = test$p.value
-      )
-    }))
-  }))
-  
-  write.xlsx(stats, paste0(prefix, "_alpha_stats.xlsx"), rowNames = FALSE)
-}
+ggsave("alpha_males_cell_w_BH.png", res_M$plot,
+       width = 10, height = 6, dpi = 600)
 
-save_alpha_outputs(alpha_F, "F", "females")
-save_alpha_outputs(alpha_M, "M", "males")
+# Export all six comparisons per metric
+write.xlsx(res_F$pvalues, "females_alpha_stats.xlsx", rowNames = FALSE)
+write.xlsx(res_M$pvalues, "males_alpha_stats.xlsx", rowNames = FALSE)
+
 
 #######################################################################################################
 # beta-diversity FEMALES
 #######################################################################################################
+
+
+library(vegan)
+library(ggrepel)
 
 # --- Metadata ---
 meta <- as(sample_data(ps_F_rar), "data.frame")
@@ -1653,69 +1866,129 @@ meta$Treatment <- factor(meta$Treatment, levels = c("Control", "HFiD", "DSS", "D
 adonis_res <- adonis2(bray_dist ~ Treatment, data = meta, permutations = 999)
 pval <- adonis_res$`Pr(>F)`[1]
 
-# --- Plot ---
-eig1 <- round(ord_bray$values$Relative_eig[1] * 100, 1)
-eig2 <- round(ord_bray$values$Relative_eig[2] * 100, 1)
-palette <- RColorBrewer::brewer.pal(4, "Set2")
+# --- Overall PERMANOVA ---
+adonis_res <- vegan::adonis2(
+  bray_dist ~ Treatment,
+  data = meta,
+  permutations = 999
+)
 
-p_beta_female <- ggplot(ord_df, aes(x = Axis.1, y = Axis.2, color = Treatment, fill = Treatment)) +
-  geom_point(size = 4, alpha = 0.8) +
-  stat_ellipse(aes(group = Treatment, fill = Treatment), geom = "polygon",
-               alpha = 0.2, color = NA, level = 0.9, type = "norm") +
-  scale_color_manual(values = setNames(palette, levels(ord_df$Treatment))) +
-  scale_fill_manual(values = setNames(palette, levels(ord_df$Treatment))) +
-  theme_bw() +
-  labs(
-    title = "Beta Diversity (PCoA - Bray–Curtis) - Females",
-    subtitle = paste("PERMANOVA p =", signif(pval, 3)),
-    x = paste0("PCoA 1 (", eig1, "%)"),
-    y = paste0("PCoA 2 (", eig2, "%)")
-  ) +
-  theme(
-    plot.title = element_text(size = 16, face = "bold", hjust = 0.5),
-    plot.subtitle = element_text(size = 12, face = "italic", hjust = 0.5),
-    axis.text = element_text(size = 12),
-    axis.title = element_text(size = 14, face = "bold"),
-    legend.title = element_text(size = 12, face = "bold"),
-    legend.text = element_text(size = 11)
+overall_R2 <- adonis_res$R2[1]
+overall_p <- adonis_res$`Pr(>F)`[1]
+
+
+# --- Pairwise PERMANOVA function ---
+pairwise_permanova <- function(dist_matrix, metadata, comparisons,
+                               permutations = 999) {
+  
+  results <- lapply(comparisons, function(comp) {
+    
+    # Identify samples belonging to the two groups
+    keep_samples <- metadata$SampleID[
+      metadata$Treatment %in% comp
+    ]
+    
+    # Subset metadata and distance matrix
+    pair_meta <- metadata[
+      match(keep_samples, metadata$SampleID),
+      ,
+      drop = FALSE
+    ]
+    
+    pair_dist <- as.dist(
+      dist_matrix[keep_samples, keep_samples]
+    )
+    
+    # Run PERMANOVA
+    res <- vegan::adonis2(
+      pair_dist ~ Treatment,
+      data = pair_meta,
+      permutations = permutations
+    )
+    
+    data.frame(
+      Comparison = paste(comp, collapse = " vs "),
+      R2 = res$R2[1],
+      p_value = res$`Pr(>F)`[1]
+    )
+  })
+  
+  results <- bind_rows(results)
+  
+  # Adjust p-values across the three pairwise comparisons
+  results$p_adjusted <- p.adjust(
+    results$p_value,
+    method = "BH"
   )
+  
+  return(results)
+}
 
-# --- Display / Save ---
-p_beta_female
-ggsave("beta_females.png", plot = p_beta_female, width = 8, height = 6, dpi = 600)
 
-library(phyloseq)
-library(dplyr)
-library(ggplot2)
-library(RColorBrewer)
-library(ape)
-library(ggpubr)
+# --- Run pairwise comparisons ---
+comparisons <- list(
+  c("DSS+HFiD", "DSS"),
+  c("DSS", "Control"),
+  c("Control", "HFiD")
+)
 
-# --- Metadata ---
-meta <- as(sample_data(ps_F_rar), "data.frame")
-meta$SampleID <- rownames(meta)
-meta$Treatment <- factor(meta$Treatment, levels = c("Control", "HFiD", "DSS", "DSS+HFiD"))
+# Ensure distance matrix and metadata have matching sample order
+dist_matrix <- as.matrix(bray_dist)
 
-# --- Bray–Curtis distance and PCoA ---
-bray_dist <- phyloseq::distance(ps_F_rar, method = "bray")
-ord_bray <- ape::pcoa(bray_dist)
+meta <- meta[
+  match(rownames(dist_matrix), meta$SampleID),
+  ,
+  drop = FALSE
+]
 
-# --- Prepare plotting data frame ---
-ord_df <- as.data.frame(ord_bray$vectors[,1:2])
-colnames(ord_df) <- c("Axis.1","Axis.2")
-ord_df$SampleID <- rownames(ord_df)
-ord_df <- merge(ord_df, meta, by="SampleID")
+pairwise_results <- pairwise_permanova(
+  dist_matrix = dist_matrix,
+  metadata = meta,
+  comparisons = comparisons,
+  permutations = 999
+)
 
-# --- PERMANOVA ---
-adonis_res <- adonis2(bray_dist ~ Treatment, data = meta, permutations = 999)
-pval <- adonis_res$`Pr(>F)`[1]
-pval_text <- ifelse(pval < 0.001, "p < 0.001", paste0("p = ", formatC(pval, format="f", digits=3)))
+# View results
+pairwise_results
 
-# --- Variance explained ---
-eig1 <- round(ord_bray$values$Relative_eig[1] * 100, 1)
-eig2 <- round(ord_bray$values$Relative_eig[2] * 100, 1)
+# Format p-values
+format_p <- function(p) {
+  ifelse(
+    p < 0.001,
+    "< 0.001",
+    paste0("= ", formatC(p, format = "f", digits = 3))
+  )
+}
 
-# --- Cell-style muted palette ---
+# Overall PERMANOVA
+overall_text <- paste0(
+  "Overall PERMANOVA: R² = ",
+  round(overall_R2, 3),
+  ", p ",
+  format_p(overall_p)
+)
+
+# Pairwise PERMANOVA annotations
+pairwise_caption <- paste0(
+  pairwise_results$Comparison,
+  ": R² = ",
+  round(pairwise_results$R2, 3),
+  ", adjusted p ",
+  sapply(pairwise_results$p_adjusted, format_p)
+)
+
+pairwise_caption <- paste(
+  pairwise_caption,
+  collapse = "\n"
+)
+
+# Set treatment order
+ord_df$Treatment <- factor(
+  ord_df$Treatment,
+  levels = c("Control", "HFiD", "DSS", "DSS+HFiD")
+)
+
+# Cell-style palette
 cell_palette <- c(
   "Control"   = "#2C7FB8",
   "HFiD"      = "#D9A441",
@@ -1724,30 +1997,111 @@ cell_palette <- c(
 )
 
 # --- Plot ---
-p_beta_female <- ggplot(ord_df, aes(x=Axis.1, y=Axis.2, color=Treatment, fill=Treatment)) +
-  geom_point(size=4, alpha=0.8, stroke=0.5, shape=21, color="black") +
-  stat_ellipse(aes(group=Treatment, fill=Treatment), geom="polygon", alpha=0.2, color=NA, level=0.9, type="norm") +
-  scale_color_manual(values=cell_palette) +
-  scale_fill_manual(values=cell_palette) +
+eig1 <- round(ord_bray$values$Relative_eig[1] * 100, 1)
+eig2 <- round(ord_bray$values$Relative_eig[2] * 100, 1)
+palette <- RColorBrewer::brewer.pal(4, "Set2")
+
+# --- Plot ---
+p_beta_female <- ggplot(
+  ord_df,
+  aes(x = Axis.1, y = Axis.2, color = Treatment, fill = Treatment)
+) +
+  
+  geom_point(
+    size = 7,
+    alpha = 0.9,
+    stroke = 0.5,
+    shape = 21,
+    aes(fill = Treatment),
+    color = "black"
+  ) +
+  geom_text(
+    aes(label = sub("^KS", "", SampleID)),
+    size = 2.8,
+    color = "black",
+    fontface = "bold"
+  ) +
+  
+  stat_ellipse(
+    aes(group = Treatment, fill = Treatment),
+    geom = "polygon",
+    alpha = 0.2,
+    color = NA,
+    level = 0.9,
+    type = "norm"
+  ) +
+  scale_color_manual(
+    values = cell_palette,
+    breaks = c("Control", "HFiD", "DSS", "DSS+HFiD"),
+    drop = FALSE
+  ) +
+  scale_fill_manual(
+    values = cell_palette,
+    breaks = c("Control", "HFiD", "DSS", "DSS+HFiD"),
+    drop = FALSE
+  ) +
+
   labs(
     title = "Beta Diversity (PCoA - Bray–Curtis) - Females",
-    subtitle = pval_text,
+    subtitle = overall_text,
+    caption = pairwise_caption,
     x = paste0("PCoA 1 (", eig1, "%)"),
     y = paste0("PCoA 2 (", eig2, "%)")
   ) +
-  theme_classic(base_size=12) +
+  
+  theme_classic(base_size = 12) +
+  
   theme(
-    plot.title = element_text(face="bold", size=14, hjust=0.5),
-    plot.subtitle = element_text(face="italic", size=11, hjust=0.5),
-    axis.title = element_text(face="bold", size=12),
-    axis.text = element_text(size=10, color="black"),
-    legend.position="right",
-    legend.title = element_text(face="bold", size=11),
-    legend.text = element_text(size=10)
+    plot.title = element_text(
+      face = "bold", size = 14, hjust = 0.5
+    ),
+    plot.subtitle = element_text(
+      face = "italic", size = 10, hjust = 0.5
+    ),
+    plot.caption = element_text(
+      size = 9,
+      hjust = 0,
+      lineheight = 1.3,
+      color = "black"
+    ),
+    axis.title = element_text(
+      face = "bold", size = 12
+    ),
+    axis.text = element_text(
+      size = 10, color = "black"
+    ),
+    legend.position = "right",
+    legend.title = element_text(
+      face = "bold", size = 11
+    ),
+    legend.text = element_text(size = 10),
+    
+    plot.margin = margin(10, 10, 15, 10)
   )
 
-# --- Save ---
-ggsave("beta_females_cell.png", p_beta_female, width=8, height=6, dpi=600)
+# --- Display / Save ---
+p_beta_female
+
+ggsave(
+  "beta_females_cell_PERM_ID.png",
+  p_beta_female,
+  width = 8,
+  height = 7,
+  dpi = 600
+)
+
+# Export statistics
+openxlsx::write.xlsx(
+  list(
+    Overall_PERMANOVA = as.data.frame(adonis_res),
+    Pairwise_PERMANOVA = pairwise_results
+  ),
+  "beta_diversity_PERMANOVA_females_PERM.xlsx",
+  overwrite = TRUE
+)
+
+
+
 ##########################################################################################
 #BETA MALES
 ##########################################################################################
@@ -1759,30 +2113,150 @@ library(ape)
 library(ggpubr)
 
 # --- Metadata ---
+# --- Metadata ---
 meta <- as(sample_data(ps_M_rar), "data.frame")
 meta$SampleID <- rownames(meta)
-meta$Treatment <- factor(meta$Treatment, levels = c("Control", "HFiD", "DSS", "DSS+HFiD"))
 
-# --- Bray–Curtis distance and PCoA ---
+# --- Bray–Curtis distance ---
 bray_dist <- phyloseq::distance(ps_M_rar, method = "bray")
+
+# --- PCoA ---
 ord_bray <- ape::pcoa(bray_dist)
 
-# --- Prepare plotting data frame ---
-ord_df <- as.data.frame(ord_bray$vectors[,1:2])
-colnames(ord_df) <- c("Axis.1","Axis.2")
+# --- Make plotting data frame ---
+ord_df <- as.data.frame(ord_bray$vectors[, 1:2])
+colnames(ord_df) <- c("Axis.1", "Axis.2")
 ord_df$SampleID <- rownames(ord_df)
-ord_df <- merge(ord_df, meta, by="SampleID")
+ord_df <- merge(ord_df, meta, by = "SampleID")
 
 # --- PERMANOVA ---
+meta$Treatment <- factor(meta$Treatment, levels = c("Control", "HFiD", "DSS", "DSS+HFiD"))
 adonis_res <- adonis2(bray_dist ~ Treatment, data = meta, permutations = 999)
 pval <- adonis_res$`Pr(>F)`[1]
-pval_text <- ifelse(pval < 0.001, "p < 0.001", paste0("p = ", formatC(pval, format="f", digits=3)))
 
-# --- Variance explained ---
-eig1 <- round(ord_bray$values$Relative_eig[1] * 100, 1)
-eig2 <- round(ord_bray$values$Relative_eig[2] * 100, 1)
+# --- Overall PERMANOVA ---
+adonis_res <- vegan::adonis2(
+  bray_dist ~ Treatment,
+  data = meta,
+  permutations = 999
+)
 
-# --- Cell-style muted palette ---
+overall_R2 <- adonis_res$R2[1]
+overall_p <- adonis_res$`Pr(>F)`[1]
+
+
+# --- Pairwise PERMANOVA function ---
+pairwise_permanova <- function(dist_matrix, metadata, comparisons,
+                               permutations = 999) {
+  
+  results <- lapply(comparisons, function(comp) {
+    
+    # Identify samples belonging to the two groups
+    keep_samples <- metadata$SampleID[
+      metadata$Treatment %in% comp
+    ]
+    
+    # Subset metadata and distance matrix
+    pair_meta <- metadata[
+      match(keep_samples, metadata$SampleID),
+      ,
+      drop = FALSE
+    ]
+    
+    pair_dist <- as.dist(
+      dist_matrix[keep_samples, keep_samples]
+    )
+    
+    # Run PERMANOVA
+    res <- vegan::adonis2(
+      pair_dist ~ Treatment,
+      data = pair_meta,
+      permutations = permutations
+    )
+    
+    data.frame(
+      Comparison = paste(comp, collapse = " vs "),
+      R2 = res$R2[1],
+      p_value = res$`Pr(>F)`[1]
+    )
+  })
+  
+  results <- bind_rows(results)
+  
+  # Adjust p-values across the three pairwise comparisons
+  results$p_adjusted <- p.adjust(
+    results$p_value,
+    method = "BH"
+  )
+  
+  return(results)
+}
+
+
+# --- Run pairwise comparisons ---
+comparisons <- list(
+  c("DSS+HFiD", "DSS"),
+  c("DSS", "Control"),
+  c("Control", "HFiD")
+)
+
+# Ensure distance matrix and metadata have matching sample order
+dist_matrix <- as.matrix(bray_dist)
+
+meta <- meta[
+  match(rownames(dist_matrix), meta$SampleID),
+  ,
+  drop = FALSE
+]
+
+pairwise_results <- pairwise_permanova(
+  dist_matrix = dist_matrix,
+  metadata = meta,
+  comparisons = comparisons,
+  permutations = 999
+)
+
+# View results
+pairwise_results
+
+# Format p-values
+format_p <- function(p) {
+  ifelse(
+    p < 0.001,
+    "< 0.001",
+    paste0("= ", formatC(p, format = "f", digits = 3))
+  )
+}
+
+# Overall PERMANOVA
+overall_text <- paste0(
+  "Overall PERMANOVA: R² = ",
+  round(overall_R2, 3),
+  ", p ",
+  format_p(overall_p)
+)
+
+# Pairwise PERMANOVA annotations
+pairwise_caption <- paste0(
+  pairwise_results$Comparison,
+  ": R² = ",
+  round(pairwise_results$R2, 3),
+  ", adjusted p ",
+  sapply(pairwise_results$p_adjusted, format_p)
+)
+
+pairwise_caption <- paste(
+  pairwise_caption,
+  collapse = "\n"
+)
+
+# Set treatment order
+ord_df$Treatment <- factor(
+  ord_df$Treatment,
+  levels = c("Control", "HFiD", "DSS", "DSS+HFiD")
+)
+
+# Cell-style palette
 cell_palette <- c(
   "Control"   = "#2C7FB8",
   "HFiD"      = "#D9A441",
@@ -1791,167 +2265,108 @@ cell_palette <- c(
 )
 
 # --- Plot ---
-p_beta_female <- ggplot(ord_df, aes(x=Axis.1, y=Axis.2, color=Treatment, fill=Treatment)) +
-  geom_point(size=4, alpha=0.8, stroke=0.5, shape=21, color="black") +
-  stat_ellipse(aes(group=Treatment, fill=Treatment), geom="polygon", alpha=0.2, color=NA, level=0.9, type="norm") +
-  scale_color_manual(values=cell_palette) +
-  scale_fill_manual(values=cell_palette) +
+eig1 <- round(ord_bray$values$Relative_eig[1] * 100, 1)
+eig2 <- round(ord_bray$values$Relative_eig[2] * 100, 1)
+palette <- RColorBrewer::brewer.pal(4, "Set2")
+
+# --- Plot ---
+p_beta_male <- ggplot(
+  ord_df,
+  aes(x = Axis.1, y = Axis.2, color = Treatment, fill = Treatment)
+) +
+  
+  geom_point(
+    size = 7,
+    alpha = 0.9,
+    stroke = 0.5,
+    shape = 21,
+    aes(fill = Treatment),
+    color = "black"
+  ) +
+  geom_text(
+    aes(label = sub("^KS", "", SampleID)),
+    size = 2.8,
+    color = "black",
+    fontface = "bold"
+  ) +
+  
+  stat_ellipse(
+    aes(group = Treatment, fill = Treatment),
+    geom = "polygon",
+    alpha = 0.2,
+    color = NA,
+    level = 0.9,
+    type = "norm"
+  ) +
+  scale_color_manual(
+    values = cell_palette,
+    breaks = c("Control", "HFiD", "DSS", "DSS+HFiD"),
+    drop = FALSE
+  ) +
+  scale_fill_manual(
+    values = cell_palette,
+    breaks = c("Control", "HFiD", "DSS", "DSS+HFiD"),
+    drop = FALSE
+  ) +
+  
   labs(
     title = "Beta Diversity (PCoA - Bray–Curtis) - Males",
-    subtitle = pval_text,
+    subtitle = overall_text,
+    caption = pairwise_caption,
     x = paste0("PCoA 1 (", eig1, "%)"),
     y = paste0("PCoA 2 (", eig2, "%)")
   ) +
-  theme_classic(base_size=12) +
+  
+  theme_classic(base_size = 12) +
+  
   theme(
-    plot.title = element_text(face="bold", size=14, hjust=0.5),
-    plot.subtitle = element_text(face="italic", size=11, hjust=0.5),
-    axis.title = element_text(face="bold", size=12),
-    axis.text = element_text(size=10, color="black"),
-    legend.position="right",
-    legend.title = element_text(face="bold", size=11),
-    legend.text = element_text(size=10)
+    plot.title = element_text(
+      face = "bold", size = 14, hjust = 0.5
+    ),
+    plot.subtitle = element_text(
+      face = "italic", size = 10, hjust = 0.5
+    ),
+    plot.caption = element_text(
+      size = 9,
+      hjust = 0,
+      lineheight = 1.3,
+      color = "black"
+    ),
+    axis.title = element_text(
+      face = "bold", size = 12
+    ),
+    axis.text = element_text(
+      size = 10, color = "black"
+    ),
+    legend.position = "right",
+    legend.title = element_text(
+      face = "bold", size = 11
+    ),
+    legend.text = element_text(size = 10),
+    
+    plot.margin = margin(10, 10, 15, 10)
   )
 
-# --- Save ---
-ggsave("beta_males_cell.png", p_beta_female, width=8, height=6, dpi=600)
+# --- Display / Save ---
+p_beta_male
 
-#saving data
-
-export_beta_excel <- function(ord_df, meta, bray_dist, sex_label, filename){
-  
-  library(openxlsx)
-  library(dplyr)
-  
-  # -----------------------------
-  # 1. PERMANOVA (global)
-  # -----------------------------
-  adonis_res <- adonis2(bray_dist ~ Treatment, data = meta, permutations = 999)
-  
-  adonis_df <- as.data.frame(adonis_res)
-  adonis_df$Term <- rownames(adonis_df)
-  adonis_df <- adonis_df %>%
-    dplyr::select(Term, Df, `SumOfSqs`, R2, F, `Pr(>F)`)
-  
-  adonis_df$Sex <- sex_label
-  adonis_df$Test <- "PERMANOVA (Bray-Curtis)"
-  
-  # -----------------------------
-  # 2. Pairwise PERMANOVA
-  # -----------------------------
-  pairwise_permanova <- function(dist, meta){
-    
-    groups <- unique(meta$Treatment)
-    combs <- combn(groups, 2, simplify = FALSE)
-    
-    out <- lapply(combs, function(x){
-      
-      sub_meta <- meta %>% filter(Treatment %in% x)
-      sub_dist <- as.matrix(dist)[sub_meta$SampleID, sub_meta$SampleID]
-      
-      res <- adonis2(sub_dist ~ Treatment, data = sub_meta, permutations = 999)
-      
-      data.frame(
-        Group1 = x[1],
-        Group2 = x[2],
-        F = res$F[1],
-        R2 = res$R2[1],
-        p = res$`Pr(>F)`[1]
-      )
-    })
-    
-    do.call(rbind, out)
-  }
-  
-  pairwise_df <- pairwise_permanova(bray_dist, meta)
-  pairwise_df$p_adj_BH <- p.adjust(pairwise_df$p, method = "BH")
-  
-  pairwise_df$Sex <- sex_label
-  
-  # -----------------------------
-  # 3. Centroids
-  # -----------------------------
-  centroids <- ord_df %>%
-    group_by(Treatment) %>%
-    summarise(
-      Axis.1 = mean(Axis.1),
-      Axis.2 = mean(Axis.2),
-      n = n()
-    )
-  
-  centroids$Sex <- sex_label
-  
-  # -----------------------------
-  # 4. PCoA coordinates
-  # -----------------------------
-  pcoa_df <- ord_df
-  pcoa_df$Sex <- sex_label
-  
-  # -----------------------------
-  # 5. Write multi-sheet Excel
-  # -----------------------------
-  wb <- createWorkbook()
-  
-  addWorksheet(wb, "PCoA")
-  writeData(wb, "PCoA", pcoa_df)
-  
-  addWorksheet(wb, "Metadata")
-  writeData(wb, "Metadata", meta)
-  
-  addWorksheet(wb, "PERMANOVA")
-  writeData(wb, "PERMANOVA", adonis_df)
-  
-  addWorksheet(wb, "Pairwise_PERMANOVA")
-  writeData(wb, "Pairwise_PERMANOVA", pairwise_df)
-  
-  addWorksheet(wb, "Centroids")
-  writeData(wb, "Centroids", centroids)
-  
-  saveWorkbook(wb, filename, overwrite = TRUE)
-}
-
-# FEMALES
-meta_F <- as(sample_data(ps_F_rar), "data.frame")
-meta_F$SampleID <- rownames(meta_F)
-
-bray_dist_F <- phyloseq::distance(ps_F_rar, method = "bray")
-
-ord_bray_F <- ape::pcoa(bray_dist_F)
-
-ord_df_F <- as.data.frame(ord_bray_F$vectors[, 1:2])
-colnames(ord_df_F) <- c("Axis.1", "Axis.2")
-ord_df_F$SampleID <- rownames(ord_df_F)
-ord_df_F <- merge(ord_df_F, meta_F, by = "SampleID")
-
-export_beta_excel(
-  ord_df = ord_df_F,
-  meta = meta_F,
-  bray_dist = bray_dist_F,
-  sex_label = "F",
-  filename = "beta_diversity_females.xlsx"
+ggsave(
+  "beta_males_cell_PERM_ID.png",
+  p_beta_male,
+  width = 8,
+  height = 7,
+  dpi = 600
 )
 
-meta_M <- as(sample_data(ps_M_rar), "data.frame")
-meta_M$SampleID <- rownames(meta_M)
-
-bray_dist_M <- phyloseq::distance(ps_M_rar, method = "bray")
-
-ord_bray_M <- ape::pcoa(bray_dist_M)
-
-ord_df_M <- as.data.frame(ord_bray_M$vectors[, 1:2])
-colnames(ord_df_M) <- c("Axis.1", "Axis.2")
-ord_df_M$SampleID <- rownames(ord_df_M)
-ord_df_M <- merge(ord_df_M, meta_M, by = "SampleID")
-
-
-export_beta_excel(
-  ord_df = ord_df_M,
-  meta = meta_M,
-  bray_dist = bray_dist_M,
-  sex_label = "M",
-  filename = "beta_diversity_males.xlsx"
+# Export statistics
+openxlsx::write.xlsx(
+  list(
+    Overall_PERMANOVA = as.data.frame(adonis_res),
+    Pairwise_PERMANOVA = pairwise_results
+  ),
+  "beta_diversity_PERMANOVA_males_PERM.xlsx",
+  overwrite = TRUE
 )
-
 #################################################################################################
 # BUBBLE PLOT - males
 #################################################################################################
@@ -2230,6 +2645,37 @@ saveWorkbook(
   overwrite = TRUE
 )
 
+
+# check number of species after reducing significance threshold to 0.01 ----
+
+
+groups_to_compare <- c("HFiD", "DSS", "DSS+HFiD")
+
+res_list <- lapply(groups_to_compare, function(g) {
+  rbind(
+    compute_diff(df_species, sex = "M", group1 = g),
+    compute_diff(df_species, sex = "F", group1 = g)
+  )
+})
+
+res_all <- bind_rows(res_list)
+
+# -----------------------------
+# Count significant species at different thresholds
+# -----------------------------
+
+species_counts <- res_all %>%
+  group_by(Sex, Treatment) %>%
+  summarise(
+    Total_species_tested = sum(!is.na(padj)),
+    Sig_padj_0.05 = sum(padj <= 0.05, na.rm = TRUE),
+    Sig_padj_0.01 = sum(padj <= 0.01, na.rm = TRUE),
+    Sig_padj_0.001 = sum(padj <= 0.001, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+print(species_counts)
+
 #################################################################################################
 # BUBBLE PLOT - females
 #################################################################################################
@@ -2434,6 +2880,37 @@ ggsave(
 )
 
 
+
+# check number of species after reducing significance threshold to 0.01 ----
+
+
+groups_to_compare <- c("HFiD", "DSS", "DSS+HFiD")
+
+res_list <- lapply(groups_to_compare, function(g) {
+  rbind(
+    compute_diff(df_species, sex = "M", group1 = g),
+    compute_diff(df_species, sex = "F", group1 = g)
+  )
+})
+
+res_all <- bind_rows(res_list)
+
+# -----------------------------
+# Count significant species at different thresholds
+# -----------------------------
+
+species_counts <- res_all %>%
+  group_by(Sex, Treatment) %>%
+  summarise(
+    Total_species_tested = sum(!is.na(padj)),
+    Sig_padj_0.05 = sum(padj <= 0.05, na.rm = TRUE),
+    Sig_padj_0.01 = sum(padj <= 0.01, na.rm = TRUE),
+    Sig_padj_0.001 = sum(padj <= 0.001, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+print(species_counts)
+
 #saving bubble plot data
 library(openxlsx)
 library(dplyr)
@@ -2549,6 +3026,13 @@ analyze_species <- function(ps_obj,
   
   df <- psmelt(ps_species)
   
+  # Create shortened sample IDs (remove LI prefix)
+  df <- df %>%
+    mutate(
+      sample_label = sub("^KS", "", as.character(Sample)),
+      sample_label = sub("^LI", "", sample_label)
+    )
+  
   # ---------------------------------------------------------------------------
   # Order groups
   # ---------------------------------------------------------------------------
@@ -2638,10 +3122,10 @@ analyze_species <- function(ps_obj,
       linewidth = 0.4
     ) +
     
-    geom_jitter(
-      width = 0.15,
-      size = 1.3,
-      alpha = 0.6,
+    geom_text(
+      aes(label = sample_label),
+      position = position_jitter(width = 0.15, height = 0),
+      size = 2.5,
       color = "black"
     ) +
     
